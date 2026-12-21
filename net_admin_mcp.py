@@ -1,0 +1,946 @@
+# -*- coding: utf-8 -*-
+"""
+net-admin-mcp — MCP server giving AI agents network diagnostics powers.
+Ping, port checks, DNS, speed test, SSL certs, traceroute, subnet scan,
+HTTP checks, Wake-on-LAN and more — via JSON-RPC 2.0 over stdio
+(protocol 2024-11-05). Single file, standard library only. No dependencies.
+
+Core tools are cross-platform (Windows/Linux/macOS).
+Wi-Fi and adapter tools are Windows-only.
+
+Claude Desktop config (%APPDATA%\\Claude\\claude_desktop_config.json):
+{
+  "mcpServers": {
+    "net-admin": {
+      "command": "python",
+      "args": ["C:\\path\\to\\net_admin_mcp.py"]
+    }
+  }
+}
+"""
+import json
+import os
+import platform
+import socket
+import ssl
+import struct
+import subprocess
+import sys
+import threading
+import time
+import urllib.request
+
+IS_WINDOWS = os.name == "nt"
+
+PROTOCOL_VERSION = "2024-11-05"
+SERVER_NAME = "net-admin-mcp"
+SERVER_VERSION = "1.0.0"
+
+
+def require_windows():
+    if not IS_WINDOWS:
+        raise RuntimeError("Этот инструмент доступен только на Windows")
+
+
+# --------------------------------------------------------------------------- #
+#  helpers
+# --------------------------------------------------------------------------- #
+def _decode(raw):
+    """Decode console output: UTF-8 first, then OEM (cp866), then ANSI (cp1251)."""
+    for enc in ("utf-8", "cp866", "cp1251"):
+        try:
+            return raw.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("utf-8", errors="replace")
+
+
+def run_hidden(args, timeout=60):
+    """Run a console command without flashing a window; return stdout."""
+    r = subprocess.run(
+        args, capture_output=True, timeout=timeout,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    return _decode(r.stdout), _decode(r.stderr), r.returncode
+
+
+def text_result(text):
+    return {"content": [{"type": "text", "text": text}]}
+
+
+def err_result(text):
+    return {"content": [{"type": "text", "text": "Ошибка: " + text}], "isError": True}
+
+
+def _http_json(url, timeout=10):
+    req = urllib.request.Request(url, headers={"User-Agent": "net-admin-mcp"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read().decode("utf-8"))
+
+
+# --------------------------------------------------------------------------- #
+#  DNS wire helpers (no dependencies)
+# --------------------------------------------------------------------------- #
+_DNS_TYPES = {"A": 1, "NS": 2, "CNAME": 5, "SOA": 6, "PTR": 12, "MX": 15, "TXT": 16, "AAAA": 28}
+
+
+def _dns_query(name, qtype, server="8.8.8.8", timeout=5):
+    """Minimal raw DNS query over UDP. Returns list of answer strings."""
+    tid = os.urandom(2)
+    flags = b"\x01\x00"
+    header = tid + flags + b"\x00\x01\x00\x00\x00\x00\x00\x00"
+    qname = b"".join(bytes([len(p)]) + p.encode() for p in name.split(".")) + b"\x00"
+    question = qname + struct.pack(">HH", _DNS_TYPES.get(qtype.upper(), 1), 1)
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.settimeout(timeout)
+    try:
+        sock.sendto(header + question, (server, 53))
+        data, _ = sock.recvfrom(4096)
+    finally:
+        sock.close()
+    if data[2] & 0x80 == 0 and (data[3] & 0x0F) != 0:
+        raise RuntimeError(f"DNS ошибка RCODE={data[3] & 0x0F}")
+    ancount = struct.unpack(">H", data[6:8])[0]
+    offset = len(header) + len(question)
+
+    def read_name(data, off):
+        labels = []
+        jumped = False
+        end = off
+        while True:
+            ln = data[off]
+            if ln == 0:
+                if not jumped:
+                    end = off + 1
+                break
+            if ln & 0xC0 == 0xC0:
+                ptr = struct.unpack(">H", data[off:off + 2])[0] & 0x3FFF
+                if not jumped:
+                    end = off + 2
+                off = ptr
+                jumped = True
+                continue
+            off += 1
+            labels.append(data[off:off + ln].decode("utf-8", "replace"))
+            off += ln
+        return ".".join(labels), end
+
+    answers = []
+    for _ in range(ancount):
+        _, offset = read_name(data, offset)
+        rtype, _rclass, _ttl, rdlen = struct.unpack(">HHIH", data[offset:offset + 10])
+        offset += 10
+        rdata_off = offset
+        rdata = data[offset:offset + rdlen]
+        offset += rdlen
+        if rtype == 1 and rdlen == 4:
+            answers.append(socket.inet_ntoa(rdata))
+        elif rtype == 28 and rdlen == 16:
+            answers.append(socket.inet_ntop(socket.AF_INET6, rdata))
+        elif rtype in (2, 5, 12):
+            nm, _ = read_name(data, rdata_off)
+            answers.append(nm)
+        elif rtype == 15:
+            pref = struct.unpack(">H", rdata[:2])[0]
+            nm, _ = read_name(data, rdata_off + 2)
+            answers.append(f"{pref} {nm}")
+        elif rtype == 16:
+            txts = []
+            i = 0
+            while i < len(rdata):
+                ln = rdata[i]
+                txts.append(rdata[i + 1:i + 1 + ln].decode("utf-8", "replace"))
+                i += 1 + ln
+            answers.append(" ".join(txts))
+        elif rtype == 6:
+            nm, after = read_name(data, rdata_off)
+            answers.append(nm)
+        else:
+            answers.append(f"(type {rtype}) {rdata.hex()[:60]}")
+    return answers
+
+
+# --------------------------------------------------------------------------- #
+#  tools implementation
+# --------------------------------------------------------------------------- #
+def tool_ping_host(args):
+    host = args.get("host", "").strip()
+    if not host:
+        return err_result("Укажите host")
+    count = int(args.get("count", 4))
+    count = max(1, min(count, 20))
+    cmd = ["ping", "-n" if IS_WINDOWS else "-c", str(count), host]
+    if not IS_WINDOWS:
+        cmd += ["-W", "2"]
+    out, err, code = run_hidden(cmd, timeout=count * 3 + 15)
+    if code != 0 and not out.strip():
+        return err_result(f"Хост {host} недоступен: {err.strip()[:200]}")
+    return text_result(out.strip())
+
+
+def tool_port_check(args):
+    host = args.get("host", "").strip()
+    port = int(args.get("port", 0))
+    if not host or not port:
+        return err_result("Нужны host и port")
+    timeout = float(args.get("timeout", 5))
+    t0 = time.time()
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            dt = (time.time() - t0) * 1000
+            return text_result(f"{host}:{port} — ОТКРЫТ ({dt:.0f} мс)")
+    except socket.timeout:
+        return text_result(f"{host}:{port} — таймаут ({timeout:.0f} с), порт закрыт или фильтруется")
+    except OSError as e:
+        return text_result(f"{host}:{port} — закрыт ({e})")
+
+
+def tool_port_scan(args):
+    host = args.get("host", "").strip()
+    if not host:
+        return err_result("Укажите host")
+    start = int(args.get("start", 1))
+    end = int(args.get("end", 1024))
+    end = min(end, start + 5000, 65535)
+    timeout = float(args.get("timeout", 0.5))
+    open_ports = []
+    lock = threading.Lock()
+
+    def check(p):
+        try:
+            with socket.create_connection((host, p), timeout=timeout):
+                with lock:
+                    open_ports.append(p)
+        except OSError:
+            pass
+
+    threads = []
+    deadline = time.time() + 120
+    for p in range(start, end + 1):
+        if time.time() > deadline:
+            break
+        t = threading.Thread(target=check, args=(p,), daemon=True)
+        t.start()
+        threads.append(t)
+        while threading.active_count() > 200:
+            time.sleep(0.01)
+    for t in threads:
+        t.join(timeout=timeout + 1)
+    open_ports.sort()
+    if not open_ports:
+        return text_result(f"{host}: открытых портов в диапазоне {start}-{end} не найдено")
+    return text_result(f"{host}: открытые порты ({len(open_ports)}):\n" +
+                       ", ".join(str(p) for p in open_ports))
+
+
+def tool_public_ip(args=None):
+    d = None
+    errors = []
+    for url in ("https://ipinfo.io/json", "https://ifconfig.me/all.json"):
+        try:
+            d = _http_json(url)
+            break
+        except Exception as e:
+            errors.append(f"{url}: {e}")
+    if d is None:
+        try:
+            req = urllib.request.Request("https://api.ipify.org", headers={"User-Agent": "curl/8"})
+            with urllib.request.urlopen(req, timeout=10) as r:
+                ip = r.read().decode("utf-8").strip()
+            return text_result(f"IP: {ip}\n(детали провайдера недоступны)")
+        except Exception as e:
+            return err_result(f"Не удалось определить внешний IP: {e}")
+    lines = [f"IP: {d.get('ip', '?')}",
+             f"Провайдер: {d.get('org', d.get('asn_org', '?'))}",
+             f"Локация: {d.get('city', '?')}, {d.get('region', '?')}, {d.get('country', '?')}",
+             f"Хостнейм: {d.get('hostname', '?')}"]
+    return text_result("\n".join(lines))
+
+
+def tool_speed_test(args):
+    mb = int(args.get("mb", 25))
+    mb = max(5, min(mb, 200))
+    url = f"https://speed.cloudflare.com/__down?bytes={mb * 1024 * 1024}"
+    req = urllib.request.Request(url, headers={"User-Agent": "net-admin-mcp"})
+    t0 = time.time()
+    got = 0
+    try:
+        with urllib.request.urlopen(req, timeout=90) as r:
+            while True:
+                chunk = r.read(65536)
+                if not chunk:
+                    break
+                got += len(chunk)
+    except Exception as e:
+        return err_result(f"Тест не удался: {e}")
+    dt = time.time() - t0
+    if dt <= 0:
+        return err_result("Слишком быстро для замера")
+    return text_result(f"Скачано: {got / (1024**2):.1f} MB за {dt:.1f} с\n"
+                       f"Скорость: {got * 8 / dt / 1_000_000:.1f} Мбит/с (download)")
+
+
+def tool_dns_test(args=None):
+    providers = [
+        ("Cloudflare", "1.1.1.1"), ("Google", "8.8.8.8"),
+        ("Quad9", "9.9.9.9"), ("AdGuard", "94.140.14.14"),
+    ]
+    domain = "github.com"
+    results = {}
+
+    def worker(name, server):
+        times = []
+        for _ in range(3):
+            t0 = time.time()
+            try:
+                _dns_query(domain, "A", server=server, timeout=3)
+                times.append((time.time() - t0) * 1000)
+            except Exception:
+                pass
+        results[name] = (server, times)
+
+    threads = [threading.Thread(target=worker, args=(n, s)) for n, s in providers]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=12)
+    lines = ["Скорость ответа DNS-провайдеров (среднее из 3 запросов):"]
+    for name, server in providers:
+        srv, times = results.get(name, (server, []))
+        if times:
+            lines.append(f"  {name:12} ({srv:15}) — {sum(times) / len(times):.0f} мс")
+        else:
+            lines.append(f"  {name:12} ({srv:15}) — недоступен")
+    return text_result("\n".join(lines))
+
+
+def tool_dns_lookup(args):
+    domain = args.get("domain", "").strip()
+    if not domain:
+        return err_result("Укажите domain")
+    qtype = (args.get("type") or "A").upper()
+    if qtype not in _DNS_TYPES:
+        return err_result(f"Тип {qtype} не поддерживается ({', '.join(_DNS_TYPES)})")
+    server = args.get("server", "8.8.8.8")
+    try:
+        answers = _dns_query(domain, qtype, server=server)
+    except Exception as e:
+        return err_result(f"Запрос не удался: {e}")
+    if not answers:
+        return text_result(f"{domain} ({qtype}): записей нет")
+    return text_result(f"{domain} ({qtype} via {server}):\n" + "\n".join("  " + a for a in answers))
+
+
+def tool_reverse_dns(args):
+    ip = args.get("ip", "").strip()
+    if not ip:
+        return err_result("Укажите ip")
+    try:
+        name, aliases, _ = socket.gethostbyaddr(ip)
+    except (socket.herror, socket.gaierror) as e:
+        return text_result(f"{ip}: PTR-запись не найдена ({e})")
+    out = f"{ip} -> {name}"
+    if aliases:
+        out += "\nАлиасы: " + ", ".join(aliases)
+    return text_result(out)
+
+
+def tool_traceroute(args):
+    host = args.get("host", "").strip()
+    if not host:
+        return err_result("Укажите host")
+    hops = int(args.get("max_hops", 20))
+    if IS_WINDOWS:
+        cmd = ["tracert", "-h", str(hops), "-w", "1000", host]
+    else:
+        cmd = ["traceroute", "-m", str(hops), "-w", "1", host]
+    out, err, code = run_hidden(cmd, timeout=hops * 5 + 30)
+    if code != 0 and not out.strip():
+        return err_result(f"Трассировка не удалась: {err.strip()[:300]}")
+    return text_result(out.strip()[:6000])
+
+
+def tool_http_check(args):
+    url = args.get("url", "").strip()
+    if not url:
+        return err_result("Укажите url")
+    if not url.startswith(("http://", "https://")):
+        url = "https://" + url
+    req = urllib.request.Request(url, headers={"User-Agent": "net-admin-mcp"}, method="GET")
+    t0 = time.time()
+    try:
+        with urllib.request.urlopen(req, timeout=15) as r:
+            dt = (time.time() - t0) * 1000
+            body = r.read(2048)
+            lines = [f"URL: {r.geturl()}",
+                     f"Статус: {r.status} {r.reason}",
+                     f"Время ответа: {dt:.0f} мс",
+                     "Заголовки:"]
+            for k, v in list(r.headers.items())[:15]:
+                lines.append(f"  {k}: {v}")
+            lines.append(f"Тело (первые байты): {len(body)} байт получено")
+            return text_result("\n".join(lines))
+    except urllib.error.HTTPError as e:
+        dt = (time.time() - t0) * 1000
+        return text_result(f"URL: {url}\nСтатус: {e.code} {e.reason}\nВремя ответа: {dt:.0f} мс")
+    except Exception as e:
+        return err_result(f"Запрос не удался: {e}")
+
+
+def tool_ssl_check(args):
+    host = args.get("host", "").strip()
+    port = int(args.get("port", 443))
+    if not host:
+        return err_result("Укажите host")
+    try:
+        ctx = ssl.create_default_context()
+        with socket.create_connection((host, port), timeout=10) as sock:
+            with ctx.wrap_socket(sock, server_hostname=host) as ssock:
+                cert = ssock.getpeercert()
+    except ssl.SSLCertVerificationError as e:
+        return text_result(f"{host}:{port} — ПРОБЛЕМА С СЕРТИФИКАТОМ: {e}")
+    except Exception as e:
+        return err_result(f"TLS-подключение не удалось: {e}")
+    not_after = cert.get("notAfter", "")
+    exp = time.strptime(not_after, "%b %d %H:%M:%S %Y %Z") if not_after else None
+    days_left = int((time.mktime(exp) - time.time()) / 86400) if exp else -1
+    issuer = dict(x[0] for x in cert.get("issuer", []))
+    subject = dict(x[0] for x in cert.get("subject", []))
+    sans = [v for t, v in cert.get("subjectAltName", []) if t == "DNS"][:10]
+    lines = [f"{host}:{port}",
+             f"Издатель: {issuer.get('organizationName', '?')} ({issuer.get('commonName', '?')})",
+             f"Субъект: {subject.get('commonName', '?')}",
+             f"Действует до: {not_after} (осталось {days_left} дн.)",
+             f"SAN: {', '.join(sans) if sans else '—'}"]
+    if 0 <= days_left <= 30:
+        lines.append(f"⚠ Сертификат истекает через {days_left} дн.!")
+    return text_result("\n".join(lines))
+
+
+def tool_subnet_scan(args):
+    subnet = args.get("subnet", "").strip()
+    if not subnet:
+        # автодетект своей подсети
+        try:
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            s.connect(("8.8.8.8", 80))
+            local_ip = s.getsockname()[0]
+            s.close()
+            subnet = ".".join(local_ip.split(".")[:3]) + ".0/24"
+        except OSError:
+            return err_result("Не удалось определить локальную подсеть, укажите subnet")
+    base = subnet.split("/")[0].rsplit(".", 1)[0]
+    alive = []
+    lock = threading.Lock()
+    ping_flag = "-n" if IS_WINDOWS else "-c"
+    wait_flag = ["-w", "300"] if IS_WINDOWS else ["-W", "1"]
+
+    def probe(i):
+        ip = f"{base}.{i}"
+        r = subprocess.run(["ping", ping_flag, "1"] + wait_flag + [ip],
+                           capture_output=True, timeout=3,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        if r.returncode == 0:
+            with lock:
+                alive.append(ip)
+
+    threads = []
+    for i in range(1, 255):
+        t = threading.Thread(target=probe, args=(i,), daemon=True)
+        t.start()
+        threads.append(t)
+        while threading.active_count() > 64:
+            time.sleep(0.02)
+    for t in threads:
+        t.join(timeout=4)
+    alive.sort(key=lambda x: int(x.rsplit(".", 1)[1]))
+    lines = [f"Подсеть {subnet}: живых хостов {len(alive)} из 254"]
+    for ip in alive:
+        try:
+            nm = socket.gethostbyaddr(ip)[0]
+            lines.append(f"  {ip:16} {nm}")
+        except (socket.herror, socket.gaierror):
+            lines.append(f"  {ip}")
+    return text_result("\n".join(lines))
+
+
+def tool_wake_on_lan(args):
+    mac = args.get("mac", "").replace("-", ":").strip()
+    if not mac:
+        return err_result("Укажите mac")
+    broadcast = args.get("broadcast", "255.255.255.255")
+    port = int(args.get("port", 9))
+    try:
+        mac_bytes = bytes.fromhex(mac.replace(":", ""))
+    except ValueError:
+        return err_result("Неверный формат MAC (нужно aa:bb:cc:dd:ee:ff)")
+    packet = b"\xff" * 6 + mac_bytes * 16
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+    try:
+        sock.sendto(packet, (broadcast, port))
+    finally:
+        sock.close()
+    return text_result(f"Magic packet отправлен на {mac} через {broadcast}:{port}")
+
+
+def tool_ip_info(args):
+    ip = args.get("ip", "").strip()
+    url = f"https://ipinfo.io/{ip}/json" if ip else "https://ipinfo.io/json"
+    try:
+        d = _http_json(url)
+    except Exception as e:
+        return err_result(f"Не удалось получить данные: {e}")
+    if "bogon" in d or d.get("ip") is None:
+        return text_result(f"{ip}: приватный/серый адрес, геоданных нет")
+    lines = [f"IP: {d.get('ip', '?')}",
+             f"Провайдер: {d.get('org', '?')}",
+             f"Локация: {d.get('city', '?')}, {d.get('region', '?')}, {d.get('country', '?')}",
+             f"Координаты: {d.get('loc', '?')}",
+             f"Хостнейм: {d.get('hostname', '?')}",
+             f"Часовой пояс: {d.get('timezone', '?')}"]
+    return text_result("\n".join(lines))
+
+
+def tool_network_interfaces(args=None):
+    lines = []
+    hostname = socket.gethostname()
+    lines.append(f"Хост: {hostname}")
+    seen = set()
+    try:
+        for info in socket.getaddrinfo(hostname, None):
+            fam, _, _, _, addr = info
+            ip = addr[0]
+            if ip in seen or ip.startswith("fe80"):
+                continue
+            seen.add(ip)
+            fam_s = "IPv4" if fam == socket.AF_INET else "IPv6"
+            lines.append(f"  {fam_s}: {ip}")
+    except socket.gaierror:
+        pass
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("8.8.8.8", 80))
+        lines.append(f"Основной IP (маршрут наружу): {s.getsockname()[0]}")
+        s.close()
+    except OSError:
+        pass
+    return text_result("\n".join(lines))
+
+
+def tool_net_quality(args):
+    host = args.get("host", "1.1.1.1").strip()
+    count = int(args.get("count", 10))
+    count = max(4, min(count, 50))
+    flag = "-n" if IS_WINDOWS else "-c"
+    out, _, _ = run_hidden(["ping", flag, str(count), host], timeout=count * 2 + 20)
+    times = []
+    import re
+    for line in out.splitlines():
+        low = line.lower()
+        if ("ответ от" not in low) and ("reply from" not in low):
+            continue
+        if re.search(r"<\s*1\s*(?:ms|мс)", low):
+            times.append(0.5)
+            continue
+        m = re.search(r"=\s*(\d+(?:[.,]\d+)?)\s*(?:ms|мс)", line, re.IGNORECASE)
+        if m:
+            times.append(float(m.group(1).replace(",", ".")))
+    lost = count - len(times)
+    if not times:
+        return text_result(f"{host}: все {count} пакетов потеряны — хост недоступен")
+    jitter = 0.0
+    if len(times) > 1:
+        jitter = sum(abs(times[i] - times[i - 1]) for i in range(1, len(times))) / (len(times) - 1)
+    lines = [f"Качество канала до {host} ({count} пакетов):",
+             f"  Потери: {lost}/{count} ({lost / count * 100:.0f}%)",
+             f"  Задержка: мин {min(times):.0f} / ср {sum(times) / len(times):.0f} / макс {max(times):.0f} мс",
+             f"  Джиттер: {jitter:.0f} мс",
+             "  Оценка: " + ("отлично для игр/звонков" if lost == 0 and jitter < 5
+                             else "нормально для работы" if lost / count < 0.05 and jitter < 30
+                             else "плохо — возможны лаги")]
+    return text_result("\n".join(lines))
+
+
+def tool_banner_grab(args):
+    host = args.get("host", "").strip()
+    port = int(args.get("port", 0))
+    if not host or not port:
+        return err_result("Нужны host и port")
+    timeout = float(args.get("timeout", 5))
+    try:
+        with socket.create_connection((host, port), timeout=timeout) as s:
+            s.settimeout(timeout)
+            if port in (80, 8080):
+                s.sendall(b"HEAD / HTTP/1.0\r\nHost: x\r\n\r\n")
+            try:
+                banner = s.recv(512).decode("utf-8", "replace").strip()
+            except socket.timeout:
+                banner = ""
+    except OSError as e:
+        return text_result(f"{host}:{port} — не удалось прочитать баннер ({e})")
+    if not banner:
+        return text_result(f"{host}:{port} — сервис не прислал баннер (пассивный)")
+    return text_result(f"{host}:{port} баннер:\n{banner[:400]}")
+
+
+def tool_whois(args):
+    query = args.get("query", "").strip()
+    if not query:
+        return err_result("Укажите query (домен или IP)")
+
+    def ask(server, q, timeout=10):
+        s = socket.create_connection((server, 43), timeout=timeout)
+        s.sendall((q + "\r\n").encode())
+        data = b""
+        while True:
+            chunk = s.recv(4096)
+            if not chunk:
+                break
+            data += chunk
+            if len(data) > 20000:
+                break
+        s.close()
+        return data.decode("utf-8", "replace")
+
+    try:
+        first = ask("whois.iana.org", query)
+        refer = ""
+        for line in first.splitlines():
+            if line.lower().startswith("refer:"):
+                refer = line.split(":", 1)[1].strip()
+                break
+        if refer:
+            detailed = ask(refer, query)
+        else:
+            detailed = first
+    except OSError as e:
+        return err_result(f"WHOIS не удался: {e}")
+    keep = []
+    keys = ("domain name", "registrar", "creation", "updated", "expir", "name server",
+            "orgname", "netname", "country", "descr", "status", "sponsoring")
+    for line in detailed.splitlines():
+        low = line.lower()
+        if any(low.startswith(k) for k in keys) and ":" in line:
+            keep.append(line.strip())
+    out = "\n".join(dict.fromkeys(keep))[:3000]
+    return text_result(f"WHOIS {query}:\n{out if out else detailed[:2000]}")
+
+
+def tool_wifi_scan(args=None):
+    require_windows()
+    out, err, code = run_hidden(["netsh", "wlan", "show", "networks", "mode=bssid"], timeout=20)
+    if code != 0 or not out.strip():
+        return err_result("Wi-Fi адаптер не найден или выключен")
+    return text_result(out.strip()[:6000])
+
+
+def tool_wifi_passwords(args=None):
+    require_windows()
+    out, err, code = run_hidden(["netsh", "wlan", "show", "profiles"], timeout=20)
+    if code != 0:
+        return err_result("Wi-Fi профили недоступны (нет адаптера?): " + err.strip()[:200])
+    profiles = []
+    for line in out.splitlines():
+        if ":" in line and ("профиль" in line.lower() or "profile" in line.lower()):
+            name = line.split(":", 1)[1].strip()
+            if name:
+                profiles.append(name)
+    if not profiles:
+        return text_result("Сохранённых Wi-Fi профилей нет")
+    lines = [f"Сохранённые Wi-Fi сети ({len(profiles)}):"]
+    for name in profiles:
+        out2, _, _ = run_hidden(["netsh", "wlan", "show", "profile", f"name={name}", "key=clear"], timeout=15)
+        pwd = "—"
+        auth = ""
+        for l2 in out2.splitlines():
+            ll = l2.strip().lower()
+            if ("key content" in ll) or ("содержимое ключа" in ll):
+                pwd = l2.split(":", 1)[1].strip() if ":" in l2 else "—"
+            if ll.startswith(("authentication", "проверка подлинности")) and ":" in l2:
+                auth = l2.split(":", 1)[1].strip()
+        lines.append(f"  {name} [{auth}]: {pwd}")
+    return text_result("\n".join(lines))
+
+
+def tool_network_info(args=None):
+    require_windows()
+    out, _, _ = run_hidden(["ipconfig", "/all"])
+    return text_result(out.strip()[:8000])
+
+
+def tool_open_ports(args=None):
+    cmd = ["netstat", "-ano"] if IS_WINDOWS else ["ss", "-tlnp"]
+    out, err, code = run_hidden(cmd, timeout=30)
+    if code != 0:
+        return err_result("Не удалось получить список портов: " + err.strip()[:200])
+    lines = [l for l in out.splitlines() if "LISTEN" in l.upper()]
+    header = "Listening TCP-порты (адрес:порт + PID):" if IS_WINDOWS else "Listening TCP-порты:"
+    return text_result(header + "\n" + "\n".join(lines[:80]))
+
+
+def tool_set_dns(args):
+    require_windows()
+    adapter = args.get("adapter", "").strip()
+    primary = args.get("primary", "").strip()
+    secondary = args.get("secondary", "").strip()
+    if not adapter or not primary:
+        return err_result("Нужны adapter и primary")
+    out, err, code = run_hidden(["netsh", "interface", "ip", "set", "dnsservers",
+                                 f"name={adapter}", "static", primary, "primary"], timeout=20)
+    if code != 0:
+        return err_result("Не удалось (нужны права администратора?): " + (err.strip() or out.strip())[:300])
+    result = f"DNS {primary} установлен на адаптере «{adapter}»"
+    if secondary:
+        run_hidden(["netsh", "interface", "ip", "add", "dnsservers",
+                    f"name={adapter}", secondary, "index=2"], timeout=20)
+        result += f", запасной {secondary}"
+    run_hidden(["ipconfig", "/flushdns"])
+    return text_result(result + "\nDNS-кеш сброшен")
+
+
+def tool_flush_dns(args=None):
+    if IS_WINDOWS:
+        out, _, _ = run_hidden(["ipconfig", "/flushdns"])
+    else:
+        out, _, _ = run_hidden(["resolvectl", "flush-caches"])
+    return text_result("DNS-кеш сброшен\n" + out.strip()[:300])
+
+
+# --------------------------------------------------------------------------- #
+#  tools schema
+# --------------------------------------------------------------------------- #
+TOOLS = [
+    {"name": "ping_host", "description": "Ping a host (IP or domain) using the system ping command and return per-reply latency plus min/avg/max statistics and packet loss. Use for one-off connectivity checks; for comparing DNS providers use dns_test, for a deeper quality report (jitter) use net_quality. 'count' sets packets sent (default 4).",
+     "inputSchema": {"type": "object", "properties": {
+         "host": {"type": "string", "description": "IP or domain, e.g. 8.8.8.8 or google.com"},
+         "count": {"type": "number", "description": "number of echo requests (default 4, max 20)"}},
+         "required": ["host"]}},
+    {"name": "port_check", "description": "Check whether a single TCP port on a remote or local host is open by attempting a socket connection. Reports open/closed/timeout with connect latency in ms. Example: host='192.168.1.1', port=445. For scanning many ports at once use port_scan; for listening ports on THIS machine use open_ports.",
+     "inputSchema": {"type": "object", "properties": {
+         "host": {"type": "string", "description": "IP or hostname to connect to"},
+         "port": {"type": "number", "description": "TCP port number, e.g. 3389"},
+         "timeout": {"type": "number", "description": "seconds to wait (default 5)"}},
+         "required": ["host", "port"]}},
+    {"name": "port_scan", "description": "Scan a range of TCP ports on a host with 200 parallel threads and return the list of open ones (max 5000 ports per call, 120s deadline). Use for a broad port audit of one host; for a single known port use port_check (faster, gives latency). Output: comma-separated open port numbers or a not-found message.",
+     "inputSchema": {"type": "object", "properties": {
+         "host": {"type": "string", "description": "IP or hostname to scan"},
+         "start": {"type": "number", "description": "first port (default 1)"},
+         "end": {"type": "number", "description": "last port (default 1024, max start+5000)"},
+         "timeout": {"type": "number", "description": "per-port connect timeout in seconds (default 0.5)"}},
+         "required": ["host"]}},
+    {"name": "public_ip", "description": "Show this machine's public IP address, ISP/organization, approximate location and hostname (ipinfo.io with fallbacks). Use when the user asks for their own external IP; for geolocating ANOTHER IP use ip_info, for local adapter addresses use network_interfaces. Output: four labelled lines.",
+     "inputSchema": {"type": "object", "properties": {}}},
+    {"name": "speed_test", "description": "Measure real download speed by fetching a test file from Cloudflare's edge (default 25 MB, adjustable via 'mb', capped at 200 MB) and report downloaded size, elapsed time and Mbps. Use when the user complains about slow internet; for latency/loss/jitter use net_quality, for DNS speed use dns_test.",
+     "inputSchema": {"type": "object", "properties": {
+         "mb": {"type": "number", "description": "test file size in MB (default 25, max 200)"}}}},
+    {"name": "dns_test", "description": "Measure DNS resolution latency of major public resolvers (Cloudflare 1.1.1.1, Google 8.8.8.8, Quad9, AdGuard) via parallel raw DNS queries, ranked fastest to slowest. Use when the user asks which DNS to pick; to actually apply a server on Windows use set_dns, for resolving a specific domain use dns_lookup. Output: one 'provider (IP): N ms' line per resolver; unreachable providers are marked.",
+     "inputSchema": {"type": "object", "properties": {}}},
+    {"name": "dns_lookup", "description": "Resolve a DNS record of a specific type (A, AAAA, MX, TXT, NS, CNAME, SOA, PTR) for a domain using a raw DNS query to a chosen resolver (default 8.8.8.8). Works without system resolver, so it can compare what different DNS servers answer. Output: one record per line; empty answer yields a not-found message.",
+     "inputSchema": {"type": "object", "properties": {
+         "domain": {"type": "string", "description": "domain to query, e.g. example.com"},
+         "type": {"type": "string", "enum": ["A", "AAAA", "MX", "TXT", "NS", "CNAME", "SOA", "PTR"], "description": "record type (default A)"},
+         "server": {"type": "string", "description": "DNS resolver to ask (default 8.8.8.8)"}},
+         "required": ["domain"]}},
+    {"name": "reverse_dns", "description": "Find the PTR record (hostname) for an IP address via the system resolver. Use to identify what an IP belongs to; for provider/location details use ip_info. Returns the hostname or a not-found message.",
+     "inputSchema": {"type": "object", "properties": {
+         "ip": {"type": "string", "description": "IPv4/IPv6 address"}},
+         "required": ["ip"]}},
+    {"name": "traceroute", "description": "Trace the network path to a host hop by hop with per-hop latency (tracert/traceroute, up to max_hops). Use to find where packets slow down or die; for simple reachability use ping_host. Output mirrors the system traceroute layout, one line per hop. Can take up to a minute.",
+     "inputSchema": {"type": "object", "properties": {
+         "host": {"type": "string", "description": "destination IP or domain"},
+         "max_hops": {"type": "number", "description": "hop limit (default 20)"}},
+         "required": ["host"]}},
+    {"name": "http_check", "description": "Fetch a URL and report HTTP status, response time in ms, response headers (up to 15) and final URL after redirects. Adds https:// when no scheme is given. Use to check whether a website or API endpoint is alive; 4xx/5xx responses are reported with their status, network failures return an error.",
+     "inputSchema": {"type": "object", "properties": {
+         "url": {"type": "string", "description": "URL to check, e.g. https://api.example.com/health"}},
+         "required": ["url"]}},
+    {"name": "ssl_check", "description": "Inspect the TLS certificate of host:port (default 443): issuer, subject, expiry date with days remaining, SAN list, and a warning when the cert expires within 30 days or fails verification. Use before certificate renewals or when browsers show cert errors. Output: labelled lines.",
+     "inputSchema": {"type": "object", "properties": {
+         "host": {"type": "string", "description": "hostname, e.g. github.com"},
+         "port": {"type": "number", "description": "TLS port (default 443)"}},
+         "required": ["host"]}},
+    {"name": "subnet_scan", "description": "Discover alive hosts in the local /24 subnet by parallel ping sweep (up to 64 threads) and resolve their hostnames. 'subnet' is optional - when omitted the machine's own subnet is auto-detected. Use to find devices on the LAN; for deep port analysis of a found host use port_scan. Output: count plus 'ip hostname' lines.",
+     "inputSchema": {"type": "object", "properties": {
+         "subnet": {"type": "string", "description": "CIDR like 192.168.1.0/24 (optional, auto-detected)"}}}},
+    {"name": "wake_on_lan", "description": "Send a Wake-on-LAN magic packet to a MAC address to power on a sleeping PC on the network. Optional broadcast address (default 255.255.255.255) and UDP port (default 9). The target must have WoL enabled in BIOS/NIC settings.",
+     "inputSchema": {"type": "object", "properties": {
+         "mac": {"type": "string", "description": "target MAC, e.g. aa:bb:cc:dd:ee:ff"},
+         "broadcast": {"type": "string", "description": "broadcast address (default 255.255.255.255)"},
+         "port": {"type": "number", "description": "UDP port (default 9)"}},
+         "required": ["mac"]}},
+    {"name": "ip_info", "description": "Geolocate any IP address: ISP/organization, city/region/country, coordinates, hostname and timezone (ipinfo.io). Use to investigate a suspicious or unknown IP; for THIS machine's own address use public_ip. Private/bogon addresses yield an explanatory message.",
+     "inputSchema": {"type": "object", "properties": {
+         "ip": {"type": "string", "description": "IP to look up, e.g. 8.8.8.8"}},
+         "required": ["ip"]}},
+    {"name": "network_interfaces", "description": "List this machine's local IP addresses (IPv4/IPv6) and the primary outbound IP used for internet traffic. Cross-platform and dependency-free; on Windows use network_info for full adapter details (gateway, DNS, MAC). Output: one address per line.",
+     "inputSchema": {"type": "object", "properties": {}}},
+    {"name": "net_quality", "description": "Measure connection quality to a host: packet loss percentage, min/avg/max latency and jitter over N pings (default 10), with a plain-language verdict for gaming/calls. Use when the user complains about lag or unstable internet; for raw speed use speed_test, for a single quick check use ping_host.",
+     "inputSchema": {"type": "object", "properties": {
+         "host": {"type": "string", "description": "target host (default 1.1.1.1)"},
+         "count": {"type": "number", "description": "number of pings (default 10, max 50)"}}}},
+    {"name": "banner_grab", "description": "Connect to a TCP port and read the service banner to identify what software runs there (sends an HTTP HEAD request on ports 80/8080, passively listens otherwise). Use after port_scan to fingerprint an open port; returns a message when the service stays silent. Output: up to 400 chars of banner.",
+     "inputSchema": {"type": "object", "properties": {
+         "host": {"type": "string", "description": "IP or hostname"},
+         "port": {"type": "number", "description": "TCP port"},
+         "timeout": {"type": "number", "description": "seconds to wait (default 5)"}},
+         "required": ["host", "port"]}},
+    {"name": "whois", "description": "Query WHOIS for a domain or IP: registrar, creation/expiry dates, name servers, organization and country. Follows the IANA referral to the right registry automatically. Output: key fields, one per line. Use for ownership/age checks of a domain; for DNS records use dns_lookup instead.",
+     "inputSchema": {"type": "object", "properties": {
+         "query": {"type": "string", "description": "domain or IP, e.g. example.com"}},
+         "required": ["query"]}},
+    {"name": "wifi_scan", "description": "Windows only. Scan nearby Wi-Fi networks and report SSID, signal strength, channel, band and authentication per BSSID (netsh wlan show networks mode=bssid). Requires a Wi-Fi adapter - returns a clear error on desktops without one. Output mirrors the netsh layout, one block per network.",
+     "inputSchema": {"type": "object", "properties": {}}},
+    {"name": "wifi_passwords", "description": "Windows only. Recover saved Wi-Fi network passwords from Windows profiles (netsh wlan show profile ... key=clear), listing every saved SSID with auth type and stored password. Use when the user forgot their Wi-Fi password. Sensitive: show results only to the machine owner.",
+     "inputSchema": {"type": "object", "properties": {}}},
+    {"name": "network_info", "description": "Windows only. Full network configuration of every adapter: MAC, IPv4/IPv6, subnet mask, gateway, DHCP and DNS servers (ipconfig /all). Use for local adapter configuration questions; for a quick IP list on any OS use network_interfaces. Output: the full ipconfig report.",
+     "inputSchema": {"type": "object", "properties": {}}},
+    {"name": "open_ports", "description": "List listening TCP ports on THIS machine with local address and owning process PID (netstat -ano on Windows, ss -tlnp on Linux). Use to find what occupies a port or audit exposed services; for checking REMOTE hosts use port_check or port_scan. Output: up to 80 netstat/ss lines.",
+     "inputSchema": {"type": "object", "properties": {}}},
+    {"name": "set_dns", "description": "Windows only. Set primary (and optional secondary) DNS server on a network adapter by its name from network_info, then flush the DNS cache. Requires administrator rights. Use after dns_test shows a faster resolver; to revert, set the adapter back to DHCP via netsh.",
+     "inputSchema": {"type": "object", "properties": {
+         "adapter": {"type": "string", "description": "adapter name from network_info, e.g. Ethernet"},
+         "primary": {"type": "string", "description": "primary DNS IP, e.g. 1.1.1.1"},
+         "secondary": {"type": "string", "description": "optional secondary DNS IP, e.g. 1.0.0.1"}},
+         "required": ["adapter", "primary"]}},
+    {"name": "flush_dns", "description": "Flush the OS DNS resolver cache (ipconfig /flushdns on Windows, resolvectl on Linux). Use after changing hosts entries or DNS servers, or when sites resolve incorrectly. Returns the command output.",
+     "inputSchema": {"type": "object", "properties": {}}},
+]
+
+# MCP annotations: помогают клиенту понять безопасность инструментов
+_ANNOTATIONS = {
+    "ping_host": {"readOnlyHint": True, "destructiveHint": False},
+    "port_check": {"readOnlyHint": True, "destructiveHint": False},
+    "port_scan": {"readOnlyHint": True, "destructiveHint": False},
+    "public_ip": {"readOnlyHint": True, "destructiveHint": False},
+    "speed_test": {"readOnlyHint": True, "destructiveHint": False},
+    "dns_test": {"readOnlyHint": True, "destructiveHint": False},
+    "dns_lookup": {"readOnlyHint": True, "destructiveHint": False},
+    "reverse_dns": {"readOnlyHint": True, "destructiveHint": False},
+    "traceroute": {"readOnlyHint": True, "destructiveHint": False},
+    "http_check": {"readOnlyHint": True, "destructiveHint": False},
+    "ssl_check": {"readOnlyHint": True, "destructiveHint": False},
+    "subnet_scan": {"readOnlyHint": True, "destructiveHint": False},
+    "wake_on_lan": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True},
+    "ip_info": {"readOnlyHint": True, "destructiveHint": False},
+    "network_interfaces": {"readOnlyHint": True, "destructiveHint": False},
+    "net_quality": {"readOnlyHint": True, "destructiveHint": False},
+    "banner_grab": {"readOnlyHint": True, "destructiveHint": False},
+    "whois": {"readOnlyHint": True, "destructiveHint": False},
+    "wifi_scan": {"readOnlyHint": True, "destructiveHint": False},
+    "wifi_passwords": {"readOnlyHint": True, "destructiveHint": False},
+    "network_info": {"readOnlyHint": True, "destructiveHint": False},
+    "open_ports": {"readOnlyHint": True, "destructiveHint": False},
+    "set_dns": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True},
+    "flush_dns": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True},
+}
+
+for _tool in TOOLS:
+    _tool["annotations"] = _ANNOTATIONS.get(
+        _tool["name"], {"readOnlyHint": True, "destructiveHint": False})
+
+HANDLERS = {
+    "ping_host": tool_ping_host,
+    "port_check": tool_port_check,
+    "port_scan": tool_port_scan,
+    "public_ip": tool_public_ip,
+    "speed_test": tool_speed_test,
+    "dns_test": tool_dns_test,
+    "dns_lookup": tool_dns_lookup,
+    "reverse_dns": tool_reverse_dns,
+    "traceroute": tool_traceroute,
+    "http_check": tool_http_check,
+    "ssl_check": tool_ssl_check,
+    "subnet_scan": tool_subnet_scan,
+    "wake_on_lan": tool_wake_on_lan,
+    "ip_info": tool_ip_info,
+    "network_interfaces": tool_network_interfaces,
+    "net_quality": tool_net_quality,
+    "banner_grab": tool_banner_grab,
+    "whois": tool_whois,
+    "wifi_scan": tool_wifi_scan,
+    "wifi_passwords": tool_wifi_passwords,
+    "network_info": tool_network_info,
+    "open_ports": tool_open_ports,
+    "set_dns": tool_set_dns,
+    "flush_dns": tool_flush_dns,
+}
+
+
+# --------------------------------------------------------------------------- #
+#  JSON-RPC plumbing
+# --------------------------------------------------------------------------- #
+def send(obj):
+    sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+
+
+def handle(msg):
+    method = msg.get("method", "")
+    mid = msg.get("id")
+
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": mid, "result": {
+            "protocolVersion": PROTOCOL_VERSION,
+            "capabilities": {"tools": {}},
+            "serverInfo": {"name": SERVER_NAME, "version": SERVER_VERSION}}})
+    elif method == "notifications/initialized":
+        pass
+    elif method == "ping":
+        send({"jsonrpc": "2.0", "id": mid, "result": {}})
+    elif method == "tools/list":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"tools": TOOLS}})
+    elif method == "tools/call":
+        params = msg.get("params", {})
+        name = params.get("name", "")
+        args = params.get("arguments", {}) or {}
+        handler = HANDLERS.get(name)
+        if not handler:
+            send({"jsonrpc": "2.0", "id": mid,
+                  "result": err_result("Неизвестный инструмент: " + name)})
+            return
+        try:
+            send({"jsonrpc": "2.0", "id": mid, "result": handler(args)})
+        except Exception as exc:
+            send({"jsonrpc": "2.0", "id": mid, "result": err_result(str(exc)[:500])})
+    else:
+        if mid is not None:
+            send({"jsonrpc": "2.0", "id": mid,
+                  "error": {"code": -32601, "message": "Method not found: " + method}})
+
+
+def main():
+    if sys.stdin.isatty():
+        print(f"{SERVER_NAME} {SERVER_VERSION}")
+        print("Это MCP-сервер: он работает через AI-клиент (Claude Desktop, Cursor и др.),")
+        print("а не сам по себе. Добавьте его в конфиг клиента — пример в README.md:")
+        print()
+        print('  "mcpServers": {')
+        print('    "net-admin": {')
+        print('      "command": "python",')
+        print(f'      "args": ["{os.path.abspath(__file__)}"]')
+        print("    }")
+        print("  }")
+        print()
+        input("Нажмите Enter для выхода...")
+        return
+    sys.stdin.reconfigure(encoding="utf-8", errors="replace")
+    sys.stdout.reconfigure(encoding="utf-8")
+    sys.stderr.write(f"{SERVER_NAME} {SERVER_VERSION} running (stdio)\n")
+    sys.stderr.flush()
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            msg = json.loads(line)
+        except ValueError:
+            continue
+        try:
+            handle(msg)
+        except Exception as exc:
+            sys.stderr.write(f"handle error: {exc}\n")
+            sys.stderr.flush()
+
+
+if __name__ == "__main__":
+    main()

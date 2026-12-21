@@ -1,0 +1,107 @@
+# net-admin-mcp
+
+**MCP server that gives AI agents real network-diagnostics powers.** Ping, port checks and scans, DNS queries and provider benchmarks, speed test, SSL certificate inspection, traceroute, subnet discovery, HTTP checks, WHOIS, Wake-on-LAN and more - all through the Model Context Protocol. Single Python file, **zero dependencies**, standard library only.
+
+**Cross-platform core** (Windows / Linux / macOS) + extra Wi-Fi and adapter tools on Windows.
+
+Works with Claude Desktop, Cursor, and any MCP-compatible client.
+
+## Why
+
+AI agents can write code, but when a user asks "is the site down or is it me?", "which DNS is fastest here?" or "what's on my network?" - they need real network tools. This server gives them 24 diagnostics that run in milliseconds and require nothing but Python 3.10+.
+
+## Tools (24)
+
+| Tool | What it does |
+|---|---|
+| `ping_host` | ping any host with latency stats |
+| `port_check` | is a single TCP port open (with latency) |
+| `port_scan` | threaded port-range scan (up to 5000 ports) |
+| `public_ip` | external IP, ISP, location |
+| `speed_test` | real download speed via Cloudflare edge |
+| `dns_test` | latency benchmark of public DNS providers |
+| `dns_lookup` | raw DNS queries: A/AAAA/MX/TXT/NS/CNAME/SOA/PTR via any resolver |
+| `reverse_dns` | PTR record for an IP |
+| `traceroute` | hop-by-hop path with latencies |
+| `http_check` | URL status, response time, headers, redirects |
+| `ssl_check` | TLS certificate: issuer, expiry, days left, SAN |
+| `subnet_scan` | discover alive hosts on the LAN (auto-detects subnet) |
+| `wake_on_lan` | magic packet to wake a PC |
+| `ip_info` | geolocate any IP: ISP, city, coordinates |
+| `network_interfaces` | local IPs + primary outbound IP |
+| `net_quality` | packet loss + jitter + verdict for gaming/calls |
+| `banner_grab` | fingerprint a service on an open port |
+| `whois` | domain/IP ownership, registrar, dates |
+| `wifi_scan` 🪟 | nearby Wi-Fi networks: SSID, signal, channels |
+| `wifi_passwords` 🪟 | recover saved Wi-Fi passwords |
+| `network_info` 🪟 | full adapter config (ipconfig /all) |
+| `open_ports` | listening ports with owning PID |
+| `set_dns` 🪟 | set adapter DNS servers |
+| `flush_dns` | flush DNS cache |
+
+🪟 = Windows-only; everything else runs on Windows, Linux and macOS.
+
+## Install
+
+1. Download `net_admin_mcp.py`
+2. Add to your MCP client config. For **Claude Desktop** (`%APPDATA%\Claude\claude_desktop_config.json`):
+
+```json
+{
+  "mcpServers": {
+    "net-admin": {
+      "command": "python",
+      "args": ["C:/path/to/net_admin_mcp.py"]
+    }
+  }
+}
+```
+
+For **Cursor** (`~/.cursor/mcp.json`) the same block goes under `"mcpServers"`.
+
+3. Restart the client. Done - the agent now has 24 network tools.
+
+## Examples
+
+Ask your agent:
+
+- "Is github.com down or is it my connection?" -> `http_check` + `ping_host` + `net_quality`
+- "Which DNS is fastest for me?" -> `dns_test`, then `set_dns` to apply
+- "What devices are on my network?" -> `subnet_scan`, then `port_scan` on anything interesting
+- "When does our cert expire?" -> `ssl_check`
+- "Who owns this suspicious IP?" -> `ip_info` + `reverse_dns` + `whois`
+- "I forgot my Wi-Fi password" -> `wifi_passwords`
+
+## Safety
+
+Read-only by default: 21 of 24 tools change nothing on the system. The three mutating tools (`set_dns`, `flush_dns`, `wake_on_lan`) are idempotent and marked with MCP annotations. All scanning tools have built-in limits (threads, deadlines, caps).
+
+---
+
+# net-admin-mcp (RU)
+
+**MCP-сервер, который даёт AI-агентам настоящие сетевые инструменты диагностики.** Пинг, проверка и сканирование портов, DNS-запросы и тест провайдеров, замер скорости, проверка SSL-сертификатов, трассировка, обнаружение устройств в сети, HTTP-проверки, WHOIS, Wake-on-LAN и многое другое. Один Python-файл, **ноль зависимостей**, только стандартная библиотека.
+
+**Кроссплатформенное ядро** (Windows / Linux / macOS) + Wi-Fi и адаптеры на Windows.
+
+## Установка
+
+1. Скачайте `net_admin_mcp.py`
+2. Добавьте в конфиг клиента (пример для Claude Desktop выше в английской части)
+3. Перезапустите клиент - у агента появилось 24 сетевых инструмента
+
+## Примеры запросов
+
+- «Сайт лежит или у меня интернет?» -> `http_check` + `ping_host` + `net_quality`
+- «Какой DNS быстрее у меня?» -> `dns_test`, затем `set_dns`
+- «Кто в моей сети?» -> `subnet_scan`
+- «Когда истекает сертификат?» -> `ssl_check`
+- «Забыл пароль от Wi-Fi» -> `wifi_passwords`
+
+## Безопасность
+
+21 из 24 инструментов - только чтение. Три изменяющих (`set_dns`, `flush_dns`, `wake_on_lan`) идемпотентны и помечены MCP-аннотациями. Все сканеры имеют встроенные лимиты.
+
+## License
+
+MIT
