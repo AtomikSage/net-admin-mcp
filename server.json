@@ -1,6 +1,6 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
-  "name": "io.github.atomiksage/net-admin-mcp",
+  "name": "io.github.AtomikSage/net-admin-mcp",
   "title": "net-admin-mcp",
   "description": "Network diagnostics: ping, port scans, DNS, speed test, SSL, traceroute, WHOIS.",
   "version": "1.0.1",

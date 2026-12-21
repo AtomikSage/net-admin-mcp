@@ -1,6 +1,6 @@
 FROM python:3.12-slim
 
-LABEL io.modelcontextprotocol.server.name="io.github.atomiksage/net-admin-mcp"
+LABEL io.modelcontextprotocol.server.name="io.github.AtomikSage/net-admin-mcp"
 
 WORKDIR /app
 
