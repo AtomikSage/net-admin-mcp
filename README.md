@@ -1,5 +1,7 @@
 # net-admin-mcp
 
+[![net-admin-mcp MCP server - quality and maintenance score on Glama](https://glama.ai/mcp/servers/AtomikSage/net-admin-mcp/badges/card.svg)](https://glama.ai/mcp/servers/AtomikSage/net-admin-mcp)
+
 [![CI](https://github.com/AtomikSage/net-admin-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/AtomikSage/net-admin-mcp/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org)

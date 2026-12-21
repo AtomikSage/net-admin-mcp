@@ -34,7 +34,7 @@ IS_WINDOWS = os.name == "nt"
 
 PROTOCOL_VERSION = "2024-11-05"
 SERVER_NAME = "net-admin-mcp"
-SERVER_VERSION = "1.0.0"
+SERVER_VERSION = "1.0.1"
 
 
 def require_windows():
@@ -735,7 +735,7 @@ TOOLS = [
          "mb": {"type": "number", "description": "test file size in MB (default 25, max 200)"}}}},
     {"name": "dns_test", "description": "Measure DNS resolution latency of major public resolvers (Cloudflare 1.1.1.1, Google 8.8.8.8, Quad9, AdGuard) via parallel raw DNS queries, ranked fastest to slowest. Use when the user asks which DNS to pick; to actually apply a server on Windows use set_dns, for resolving a specific domain use dns_lookup. Output: one 'provider (IP): N ms' line per resolver; unreachable providers are marked.",
      "inputSchema": {"type": "object", "properties": {}}},
-    {"name": "dns_lookup", "description": "Resolve a DNS record of a specific type (A, AAAA, MX, TXT, NS, CNAME, SOA, PTR) for a domain using a raw DNS query to a chosen resolver (default 8.8.8.8). Works without system resolver, so it can compare what different DNS servers answer. Output: one record per line; empty answer yields a not-found message.",
+    {"name": "dns_lookup", "description": "Resolve DNS records of a specific type (A, AAAA, MX, TXT, NS, CNAME, SOA, PTR) for a domain by sending a raw DNS query directly to a chosen resolver (default 8.8.8.8), bypassing the OS resolver. Use to debug DNS issues, verify record propagation, or compare what different resolvers answer for the same name; for resolver speed comparison use dns_test, for IP-to-hostname lookups prefer reverse_dns. Output: one record per line (MX records include priority); NXDOMAIN, timeouts and unsupported types return clear error messages. Example: domain='example.com', type='MX', server='1.1.1.1'.",
      "inputSchema": {"type": "object", "properties": {
          "domain": {"type": "string", "description": "domain to query, e.g. example.com"},
          "type": {"type": "string", "enum": ["A", "AAAA", "MX", "TXT", "NS", "CNAME", "SOA", "PTR"], "description": "record type (default A)"},
@@ -754,7 +754,7 @@ TOOLS = [
      "inputSchema": {"type": "object", "properties": {
          "url": {"type": "string", "description": "URL to check, e.g. https://api.example.com/health"}},
          "required": ["url"]}},
-    {"name": "ssl_check", "description": "Inspect the TLS certificate of host:port (default 443): issuer, subject, expiry date with days remaining, SAN list, and a warning when the cert expires within 30 days or fails verification. Use before certificate renewals or when browsers show cert errors. Output: labelled lines.",
+    {"name": "ssl_check", "description": "Inspect the TLS certificate of host:port (default 443) over a real TLS handshake: issuer organization and CN, subject CN, expiry date with days remaining, up to 10 SAN entries, plus a warning when the cert expires within 30 days or fails chain verification. Use before certificate renewals, after deployments, or when browsers show cert errors; for general site availability use http_check instead. Output: labelled lines; unreachable hosts and handshake failures return a clear error. Example: host='github.com'.",
      "inputSchema": {"type": "object", "properties": {
          "host": {"type": "string", "description": "hostname, e.g. github.com"},
          "port": {"type": "number", "description": "TLS port (default 443)"}},
@@ -762,7 +762,7 @@ TOOLS = [
     {"name": "subnet_scan", "description": "Discover alive hosts in the local /24 subnet by parallel ping sweep (up to 64 threads) and resolve their hostnames. 'subnet' is optional - when omitted the machine's own subnet is auto-detected. Use to find devices on the LAN; for deep port analysis of a found host use port_scan. Output: count plus 'ip hostname' lines.",
      "inputSchema": {"type": "object", "properties": {
          "subnet": {"type": "string", "description": "CIDR like 192.168.1.0/24 (optional, auto-detected)"}}}},
-    {"name": "wake_on_lan", "description": "Send a Wake-on-LAN magic packet to a MAC address to power on a sleeping PC on the network. Optional broadcast address (default 255.255.255.255) and UDP port (default 9). The target must have WoL enabled in BIOS/NIC settings.",
+    {"name": "wake_on_lan", "description": "Power on a sleeping or shut-down PC over the network by sending a Wake-on-LAN magic packet (6x 0xFF followed by 16x the target MAC) via UDP broadcast. Parameters: mac (required, 'aa:bb:cc:dd:ee:ff' or dash-separated), broadcast (default 255.255.255.255; use the subnet broadcast like 192.168.1.255 when targeting a specific VLAN), port (default 9). The target must have WoL enabled in BIOS and NIC settings. Use to wake a home or office machine remotely, then confirm it booted with ping_host. Returns a confirmation showing where the packet was sent.",
      "inputSchema": {"type": "object", "properties": {
          "mac": {"type": "string", "description": "target MAC, e.g. aa:bb:cc:dd:ee:ff"},
          "broadcast": {"type": "string", "description": "broadcast address (default 255.255.255.255)"},
@@ -790,7 +790,7 @@ TOOLS = [
          "required": ["query"]}},
     {"name": "wifi_scan", "description": "Windows only. Scan nearby Wi-Fi networks and report SSID, signal strength, channel, band and authentication per BSSID (netsh wlan show networks mode=bssid). Requires a Wi-Fi adapter - returns a clear error on desktops without one. Output mirrors the netsh layout, one block per network.",
      "inputSchema": {"type": "object", "properties": {}}},
-    {"name": "wifi_passwords", "description": "Windows only. Recover saved Wi-Fi network passwords from Windows profiles (netsh wlan show profile ... key=clear), listing every saved SSID with auth type and stored password. Use when the user forgot their Wi-Fi password. Sensitive: show results only to the machine owner.",
+    {"name": "wifi_passwords", "description": "Windows only. Recover saved Wi-Fi network passwords from Windows profiles using netsh wlan show profile with key=clear, listing every saved SSID with its authentication type and stored plaintext password. Use when the machine owner forgot their Wi-Fi password; for nearby networks in range use wifi_scan instead. Sensitive: show results only to the machine owner. Requires a Wi-Fi adapter - returns a clear error when none is present or no profiles are saved.",
      "inputSchema": {"type": "object", "properties": {}}},
     {"name": "network_info", "description": "Windows only. Full network configuration of every adapter: MAC, IPv4/IPv6, subnet mask, gateway, DHCP and DNS servers (ipconfig /all). Use for local adapter configuration questions; for a quick IP list on any OS use network_interfaces. Output: the full ipconfig report.",
      "inputSchema": {"type": "object", "properties": {}}},
