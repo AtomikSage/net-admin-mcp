@@ -1,0 +1,20 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.atomiksage/net-admin-mcp",
+  "title": "net-admin-mcp",
+  "description": "Network diagnostics for AI agents: ping, port checks and scans, raw DNS queries and resolver benchmarks, speed test, SSL certificate inspection, traceroute, subnet discovery, HTTP checks, IP geolocation, WHOIS, banner grabbing, Wake-on-LAN. Cross-platform core (Windows/Linux/macOS) plus Windows Wi-Fi and adapter tools. Single Python file, zero dependencies.",
+  "version": "1.0.1",
+  "repository": {
+    "url": "https://github.com/AtomikSage/net-admin-mcp",
+    "source": "github"
+  },
+  "packages": [
+    {
+      "registryType": "oci",
+      "identifier": "ghcr.io/atomiksage/net-admin-mcp:1.0.1",
+      "transport": {
+        "type": "stdio"
+      }
+    }
+  ]
+}
