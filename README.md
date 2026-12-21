@@ -1,5 +1,10 @@
 # net-admin-mcp
 
+[![CI](https://github.com/AtomikSage/net-admin-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/AtomikSage/net-admin-mcp/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
+[![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org)
+[![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-lightgrey.svg)](https://github.com/AtomikSage/net-admin-mcp)
+
 **MCP server that gives AI agents real network-diagnostics powers.** Ping, port checks and scans, DNS queries and provider benchmarks, speed test, SSL certificate inspection, traceroute, subnet discovery, HTTP checks, WHOIS, Wake-on-LAN and more - all through the Model Context Protocol. Single Python file, **zero dependencies**, standard library only.
 
 **Cross-platform core** (Windows / Linux / macOS) + extra Wi-Fi and adapter tools on Windows.
@@ -75,6 +80,10 @@ Ask your agent:
 ## Safety
 
 Read-only by default: 21 of 24 tools change nothing on the system. The three mutating tools (`set_dns`, `flush_dns`, `wake_on_lan`) are idempotent and marked with MCP annotations. All scanning tools have built-in limits (threads, deadlines, caps).
+
+## Related projects
+
+- [win-admin-mcp](https://github.com/AtomikSage/win-admin-mcp) - sister MCP server for Windows system administration: services, startup apps, hosts file, temp cleanup, processes and full PowerShell (45 tools).
 
 ---
 
