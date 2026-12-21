@@ -19,8 +19,10 @@ Claude Desktop config (%APPDATA%\\Claude\\claude_desktop_config.json):
 }
 """
 import json
+import math
 import os
 import platform
+import re
 import socket
 import ssl
 import struct
@@ -29,12 +31,13 @@ import sys
 import threading
 import time
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 
 IS_WINDOWS = os.name == "nt"
 
 PROTOCOL_VERSION = "2024-11-05"
 SERVER_NAME = "net-admin-mcp"
-SERVER_VERSION = "1.0.1"
+SERVER_VERSION = "1.1.0"
 
 
 def require_windows():
@@ -534,7 +537,6 @@ def tool_net_quality(args):
     flag = "-n" if IS_WINDOWS else "-c"
     out, _, _ = run_hidden(["ping", flag, str(count), host], timeout=count * 2 + 20)
     times = []
-    import re
     for line in out.splitlines():
         low = line.lower()
         if ("ответ от" not in low) and ("reply from" not in low):
@@ -707,6 +709,199 @@ def tool_flush_dns(args=None):
 
 
 # --------------------------------------------------------------------------- #
+#  OUI table: first 3 bytes of a MAC -> vendor (compact list of common ones)
+# --------------------------------------------------------------------------- #
+_OUI_VENDORS = {
+    "3C22FB": "Apple", "A4B197": "Apple", "F01898": "Apple", "8C8590": "Apple",
+    "ACDE48": "Apple",
+    "8CF5A3": "Samsung", "342387": "Samsung", "E8508B": "Samsung",
+    "001B21": "Intel", "3C970E": "Intel", "A4C3F0": "Intel", "8C8D28": "Intel",
+    "640980": "Xiaomi", "F8A45F": "Xiaomi", "3480B3": "Xiaomi",
+    "00E0FC": "Huawei", "48DB50": "Huawei", "AC853D": "Huawei",
+    "50C7BF": "TP-Link", "30DE4B": "TP-Link", "C025E9": "TP-Link",
+    "001B54": "Cisco", "002304": "Cisco",
+    "B827EB": "Raspberry Pi", "DCA632": "Raspberry Pi", "E45F01": "Raspberry Pi",
+    "00E04C": "Realtek",
+    "049226": "ASUS", "AC220B": "ASUS",
+    "00155D": "Microsoft (Hyper-V)", "281878": "Microsoft",
+    "F4F5D8": "Google", "546009": "Google",
+    "246F28": "Espressif", "30AEA4": "Espressif",
+    "44650D": "Amazon",
+}
+
+
+def _oui_vendor(mac):
+    """Return the vendor for a MAC's OUI prefix, or '' when unknown."""
+    prefix = mac.upper().replace("-", "").replace(":", "")[:6]
+    return _OUI_VENDORS.get(prefix, "")
+
+
+def tool_arp_table(args=None):
+    entries = []  # list of (ip, mac, type)
+
+    def add(ip, mac, entry_type):
+        try:
+            if int(ip.split(".")[0]) >= 224:  # multicast/broadcast noise
+                return
+        except (ValueError, IndexError):
+            return
+        mac = mac.lower().replace("-", ":")
+        if mac == "ff:ff:ff:ff:ff:ff":
+            return
+        if entry_type.lower().startswith(("dyn", "дин")):
+            entry_type = "dynamic"
+        elif entry_type.lower().startswith(("sta", "ста")):
+            entry_type = "static"
+        entries.append((ip, mac, entry_type))
+
+    if IS_WINDOWS:
+        out, err, code = run_hidden(["arp", "-a"], timeout=15)
+        for line in out.splitlines():
+            m = re.match(r"\s*(\d+\.\d+\.\d+\.\d+)\s+([0-9a-fA-F]{2}(?:-[0-9a-fA-F]{2}){5})\s+(\S+)", line)
+            if m:
+                add(m.group(1), m.group(2), m.group(3))
+    elif platform.system() == "Darwin":
+        out, err, code = run_hidden(["arp", "-a"], timeout=15)
+        for line in out.splitlines():
+            m = re.search(r"\((\d+\.\d+\.\d+\.\d+)\) at ([0-9a-fA-F]{1,2}(?::[0-9a-fA-F]{1,2}){5})", line)
+            if m:
+                add(m.group(1), m.group(2), "dynamic")
+    else:
+        out, err, code = run_hidden(["ip", "neigh"], timeout=15)
+        if code != 0 or not out.strip():
+            # fall back to arp -a (busybox / minimal systems)
+            out, err, code = run_hidden(["arp", "-a"], timeout=15)
+            for line in out.splitlines():
+                m = re.search(r"\((\d+\.\d+\.\d+\.\d+)\) at ([0-9a-fA-F]{1,2}(?::[0-9a-fA-F]{1,2}){5})", line)
+                if m:
+                    add(m.group(1), m.group(2), "dynamic")
+        else:
+            for line in out.splitlines():
+                m = re.match(r"(\d+\.\d+\.\d+\.\d+)\s+dev\s+\S+\s+lladdr\s+([0-9a-fA-F:]{17})\s*(\S*)", line)
+                if m:
+                    state = m.group(3).upper()
+                    add(m.group(1), m.group(2), "static" if state == "PERMANENT" else "dynamic")
+
+    if not entries:
+        return text_result("ARP cache is empty (or the system arp command is unavailable)")
+    entries.sort(key=lambda e: [int(x) for x in e[0].split(".")])
+    lines = [f"Local ARP cache: {len(entries)} entries",
+             f"  {'IP':<15} {'MAC':<17} {'VENDOR':<20} TYPE"]
+    for ip, mac, entry_type in entries:
+        vendor = _oui_vendor(mac) or "?"
+        lines.append(f"  {ip:<15} {mac:<17} {vendor:<20} {entry_type}")
+    return text_result("\n".join(lines))
+
+
+_DNS_PROPAGATION_RESOLVERS = [
+    ("Cloudflare", "1.1.1.1"), ("Cloudflare alt", "1.0.0.1"),
+    ("Google", "8.8.8.8"), ("Google alt", "8.8.4.4"),
+    ("Quad9", "9.9.9.9"), ("Quad9 ECS", "9.9.9.11"),
+    ("OpenDNS", "208.67.222.222"), ("Yandex", "77.88.8.8"),
+]
+
+
+def tool_dns_propagation(args):
+    domain = args.get("domain", "").strip()
+    if not domain:
+        return err_result("'domain' is required, e.g. example.com")
+    qtype = (args.get("record_type") or "A").upper()
+    allowed = ("A", "AAAA", "MX", "TXT", "NS", "CNAME")
+    if qtype not in allowed:
+        return err_result(f"record_type {qtype} is not supported ({', '.join(allowed)})")
+
+    def probe(name, server):
+        t0 = time.time()
+        try:
+            answers = _dns_query(domain, qtype, server=server, timeout=5)
+            return name, server, sorted(a.lower() for a in answers), (time.time() - t0) * 1000, None
+        except Exception as e:
+            return name, server, None, (time.time() - t0) * 1000, str(e)[:80]
+
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        results = list(ex.map(lambda p: probe(*p), _DNS_PROPAGATION_RESOLVERS))
+
+    ok = [r for r in results if r[2] is not None]
+    distinct = {tuple(r[2]) for r in ok}
+    if len(ok) >= 2:
+        consistent = len(distinct) <= 1
+    else:
+        consistent = None  # not enough data to compare
+
+    lines = [f"{domain} ({qtype}) across {len(results)} public resolvers:"]
+    for name, server, answers, dt, error in results:
+        if answers is not None:
+            body = ", ".join(answers) if answers else "(no records)"
+            lines.append(f"  {name:<15} ({server:<15}) {dt:>5.0f} ms  {body}")
+        else:
+            lines.append(f"  {name:<15} ({server:<15})    ---  {error}")
+    if consistent is True:
+        lines.append(f"Consistent: YES - all {len(ok)} responding resolvers agree")
+    elif consistent is False:
+        lines.append(f"Consistent: NO - {len(distinct)} different answer sets "
+                     f"(propagation still in progress, or geo-DNS/round-robin)")
+    else:
+        lines.append("Consistent: UNKNOWN - fewer than 2 resolvers answered")
+    return text_result("\n".join(lines))
+
+
+def tool_http_benchmark(args):
+    url = args.get("url", "").strip()
+    if not url:
+        return err_result("'url' is required, e.g. https://api.example.com/health")
+    if not url.startswith(("http://", "https://")):
+        url = "https://" + url
+    method = (args.get("method") or "HEAD").upper()
+    if method not in ("HEAD", "GET"):
+        return err_result("method must be HEAD or GET")
+    count = max(1, min(int(args.get("requests", 10)), 50))
+    timeout = float(args.get("timeout", 10))
+
+    latencies = []
+    statuses = {}
+    failures = 0
+    for _ in range(count):
+        req = urllib.request.Request(url, headers={"User-Agent": "net-admin-mcp"}, method=method)
+        t0 = time.time()
+        status = None
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                status = r.status
+                if method == "GET":
+                    r.read()  # consume the body for a fair measurement
+        except urllib.error.HTTPError as e:
+            status = e.code  # a real HTTP response, just not 2xx
+        except Exception:
+            pass  # timeout / DNS / TLS failure
+        dt = (time.time() - t0) * 1000
+        if status is None:
+            failures += 1
+        else:
+            latencies.append(dt)
+            statuses[status] = statuses.get(status, 0) + 1
+
+    if not latencies:
+        return text_result(f"{method} {url}: all {count} requests failed (network/DNS/TLS error)")
+    latencies.sort()
+    n = len(latencies)
+
+    def pct(p):
+        idx = math.ceil(p / 100 * n) - 1
+        return latencies[max(0, min(idx, n - 1))]
+
+    mean = sum(latencies) / n
+    success = sum(v for k, v in statuses.items() if k < 400)
+    dist = ", ".join(f"{code}x{num}" for code, num in sorted(statuses.items())) or "-"
+    lines = [f"HTTP benchmark: {method} {url} x{count}",
+             f"  Success rate: {success}/{count} ({success / count * 100:.0f}%)"
+             + (f", {failures} network failures" if failures else ""),
+             f"  Latency ms: min {latencies[0]:.0f} / p50 {pct(50):.0f} / p95 {pct(95):.0f}"
+             f" / max {latencies[-1]:.0f} / mean {mean:.0f}",
+             f"  Status codes: {dist}"]
+    return text_result("\n".join(lines))
+
+
+# --------------------------------------------------------------------------- #
 #  tools schema
 # --------------------------------------------------------------------------- #
 TOOLS = [
@@ -804,6 +999,20 @@ TOOLS = [
          "required": ["adapter", "primary"]}},
     {"name": "flush_dns", "description": "Flush the OS DNS resolver cache (ipconfig /flushdns on Windows, resolvectl on Linux). Use after changing hosts entries or DNS servers, or when sites resolve incorrectly. Returns the command output.",
      "inputSchema": {"type": "object", "properties": {}}},
+    {"name": "arp_table", "description": "Show this machine's local ARP cache: every recent IP-to-MAC mapping on the LAN with entry type (dynamic/static) and the NIC vendor resolved from the MAC's OUI prefix via a built-in table of ~30 common vendors (Apple, Samsung, Intel, Xiaomi, Huawei, TP-Link, Cisco, Raspberry Pi, ASUS, Google, Espressif and more). Cross-platform: parses 'arp -a' on Windows/macOS and 'ip neigh' on Linux; multicast and broadcast entries are filtered out. Use to see which devices this machine has recently talked to and what hardware they are - ideal right after subnet_scan to put vendor names to discovered IPs. Output: aligned table 'IP MAC VENDOR TYPE'; an empty cache or a missing system command returns a clear message. No parameters.",
+     "inputSchema": {"type": "object", "properties": {}}},
+    {"name": "dns_propagation", "description": "Check DNS propagation for a name: resolve it against 8 public resolvers in parallel (Cloudflare 1.1.1.1/1.0.0.1, Google 8.8.8.8/8.8.4.4, Quad9 9.9.9.9/9.9.9.11, OpenDNS 208.67.222.222, Yandex 77.88.8.8) via raw DNS queries, then compare the answer sets. Output: one 'resolver (IP): N ms - answers' line per server plus a final 'Consistent: YES/NO' verdict - NO means propagation is still in progress or answers intentionally differ (geo-DNS/round-robin). Use right after changing DNS records to see whether the change is visible worldwide; to query one specific resolver use dns_lookup, to compare resolver speed only use dns_test. Unreachable resolvers are reported with their error instead of failing the whole check.",
+     "inputSchema": {"type": "object", "properties": {
+         "domain": {"type": "string", "description": "domain name to check, e.g. example.com"},
+         "record_type": {"type": "string", "enum": ["A", "AAAA", "MX", "TXT", "NS", "CNAME"], "description": "DNS record type to compare across resolvers (default A)"}},
+         "required": ["domain"]}},
+    {"name": "http_benchmark", "description": "Benchmark an HTTP(S) endpoint by sending N sequential requests (default 10, max 50) with HEAD or GET and computing latency statistics: min / p50 / p95 / max / mean in ms, plus the success rate and the distribution of HTTP status codes (4xx/5xx count as answered requests, network failures counted separately). Adds https:// when no scheme is given. Use to spot slow or flaky endpoints, compare performance before/after a deploy, or measure real-world response times; for a single one-off check with response headers use http_check, for raw download bandwidth use speed_test. Output: labelled stat lines, e.g. 'Latency ms: min 40 / p50 55 / p95 120 / max 300 / mean 62'.",
+     "inputSchema": {"type": "object", "properties": {
+         "url": {"type": "string", "description": "URL to benchmark, e.g. https://api.example.com/health"},
+         "requests": {"type": "number", "description": "number of requests to send (default 10, max 50)"},
+         "method": {"type": "string", "enum": ["HEAD", "GET"], "description": "HTTP method (default HEAD - lightweight, no body)"},
+         "timeout": {"type": "number", "description": "per-request timeout in seconds (default 10)"}},
+         "required": ["url"]}},
 ]
 
 # MCP annotations: помогают клиенту понять безопасность инструментов
@@ -832,6 +1041,9 @@ _ANNOTATIONS = {
     "open_ports": {"readOnlyHint": True, "destructiveHint": False},
     "set_dns": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True},
     "flush_dns": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True},
+    "arp_table": {"readOnlyHint": True, "destructiveHint": False},
+    "dns_propagation": {"readOnlyHint": True, "destructiveHint": False},
+    "http_benchmark": {"readOnlyHint": True, "destructiveHint": False},
 }
 
 for _tool in TOOLS:
@@ -863,6 +1075,9 @@ HANDLERS = {
     "open_ports": tool_open_ports,
     "set_dns": tool_set_dns,
     "flush_dns": tool_flush_dns,
+    "arp_table": tool_arp_table,
+    "dns_propagation": tool_dns_propagation,
+    "http_benchmark": tool_http_benchmark,
 }
 
 

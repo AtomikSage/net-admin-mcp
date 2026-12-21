@@ -3,7 +3,7 @@
   "name": "io.github.AtomikSage/net-admin-mcp",
   "title": "net-admin-mcp",
   "description": "Network diagnostics: ping, port scans, DNS, speed test, SSL, traceroute, WHOIS.",
-  "version": "1.0.1",
+  "version": "1.1.0",
   "repository": {
     "url": "https://github.com/AtomikSage/net-admin-mcp",
     "source": "github"
@@ -11,7 +11,7 @@
   "packages": [
     {
       "registryType": "oci",
-      "identifier": "ghcr.io/atomiksage/net-admin-mcp:1.0.1",
+      "identifier": "ghcr.io/atomiksage/net-admin-mcp:1.1.0",
       "transport": {
         "type": "stdio"
       }

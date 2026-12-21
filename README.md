@@ -15,9 +15,9 @@ Works with Claude Desktop, Cursor, and any MCP-compatible client.
 
 ## Why
 
-AI agents can write code, but when a user asks "is the site down or is it me?", "which DNS is fastest here?" or "what's on my network?" - they need real network tools. This server gives them 24 diagnostics that run in milliseconds and require nothing but Python 3.10+.
+AI agents can write code, but when a user asks "is the site down or is it me?", "which DNS is fastest here?" or "what's on my network?" - they need real network tools. This server gives them 27 diagnostics that run in milliseconds and require nothing but Python 3.10+.
 
-## Tools (24)
+## Tools (27)
 
 | Tool | What it does |
 |---|---|
@@ -28,11 +28,14 @@ AI agents can write code, but when a user asks "is the site down or is it me?", 
 | `speed_test` | real download speed via Cloudflare edge |
 | `dns_test` | latency benchmark of public DNS providers |
 | `dns_lookup` | raw DNS queries: A/AAAA/MX/TXT/NS/CNAME/SOA/PTR via any resolver |
+| `dns_propagation` | resolve a name via 8 public resolvers in parallel and compare answers |
 | `reverse_dns` | PTR record for an IP |
 | `traceroute` | hop-by-hop path with latencies |
 | `http_check` | URL status, response time, headers, redirects |
+| `http_benchmark` | N requests: latency min/p50/p95/max/mean, success rate, status codes |
 | `ssl_check` | TLS certificate: issuer, expiry, days left, SAN |
 | `subnet_scan` | discover alive hosts on the LAN (auto-detects subnet) |
+| `arp_table` | local ARP cache: IP, MAC, vendor by OUI, dynamic/static |
 | `wake_on_lan` | magic packet to wake a PC |
 | `ip_info` | geolocate any IP: ISP, city, coordinates |
 | `network_interfaces` | local IPs + primary outbound IP |
@@ -66,7 +69,7 @@ AI agents can write code, but when a user asks "is the site down or is it me?", 
 
 For **Cursor** (`~/.cursor/mcp.json`) the same block goes under `"mcpServers"`.
 
-3. Restart the client. Done - the agent now has 24 network tools.
+3. Restart the client. Done - the agent now has 27 network tools.
 
 ## Examples
 
@@ -77,11 +80,14 @@ Ask your agent:
 - "What devices are on my network?" -> `subnet_scan`, then `port_scan` on anything interesting
 - "When does our cert expire?" -> `ssl_check`
 - "Who owns this suspicious IP?" -> `ip_info` + `reverse_dns` + `whois`
+- "Has my DNS change propagated yet?" -> `dns_propagation`
+- "What devices has this machine been talking to?" -> `arp_table`
+- "Is this API endpoint slow?" -> `http_benchmark`
 - "I forgot my Wi-Fi password" -> `wifi_passwords`
 
 ## Safety
 
-Read-only by default: 21 of 24 tools change nothing on the system. The three mutating tools (`set_dns`, `flush_dns`, `wake_on_lan`) are idempotent and marked with MCP annotations. All scanning tools have built-in limits (threads, deadlines, caps).
+Read-only by default: 24 of 27 tools change nothing on the system. The three mutating tools (`set_dns`, `flush_dns`, `wake_on_lan`) are idempotent and marked with MCP annotations. All scanning tools have built-in limits (threads, deadlines, caps).
 
 ## Related projects
 
@@ -99,7 +105,7 @@ Read-only by default: 21 of 24 tools change nothing on the system. The three mut
 
 1. Скачайте `net_admin_mcp.py`
 2. Добавьте в конфиг клиента (пример для Claude Desktop выше в английской части)
-3. Перезапустите клиент - у агента появилось 24 сетевых инструмента
+3. Перезапустите клиент - у агента появилось 27 сетевых инструментов
 
 ## Примеры запросов
 
@@ -107,11 +113,14 @@ Read-only by default: 21 of 24 tools change nothing on the system. The three mut
 - «Какой DNS быстрее у меня?» -> `dns_test`, затем `set_dns`
 - «Кто в моей сети?» -> `subnet_scan`
 - «Когда истекает сертификат?» -> `ssl_check`
+- «Обновились ли DNS-записи после смены?» -> `dns_propagation`
+- «С какими устройствами общался этот компьютер?» -> `arp_table`
+- «API отвечает медленно?» -> `http_benchmark`
 - «Забыл пароль от Wi-Fi» -> `wifi_passwords`
 
 ## Безопасность
 
-21 из 24 инструментов - только чтение. Три изменяющих (`set_dns`, `flush_dns`, `wake_on_lan`) идемпотентны и помечены MCP-аннотациями. Все сканеры имеют встроенные лимиты.
+24 из 27 инструментов - только чтение. Три изменяющих (`set_dns`, `flush_dns`, `wake_on_lan`) идемпотентны и помечены MCP-аннотациями. Все сканеры имеют встроенные лимиты.
 
 ## License
 
