@@ -1,5 +1,7 @@
 # net-admin-mcp
 
+[![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-atomiksage-net-admin-mcp-34f06bb0/badge.svg)](https://www.tensorblock.co/mcp/servers/github-atomiksage-net-admin-mcp-34f06bb0)
+
 [![net-admin-mcp MCP server - quality and maintenance score on Glama](https://glama.ai/mcp/servers/AtomikSage/net-admin-mcp/badges/card.svg)](https://glama.ai/mcp/servers/AtomikSage/net-admin-mcp)
 
 [![CI](https://github.com/AtomikSage/net-admin-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/AtomikSage/net-admin-mcp/actions/workflows/ci.yml)
