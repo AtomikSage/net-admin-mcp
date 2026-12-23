@@ -1,6 +1,6 @@
 # net-admin-mcp
 
-[![net-admin-mcp MCP server - quality and maintenance score on Glama](https://glama.ai/mcp/servers/AtomikSage/net-admin-mcp/badges/card.svg)](https://glama.ai/mcp/servers/AtomikSage/net-admin-mcp)
+[![net-admin-mcp MCP server - quality and maintenance score on Glama](https://glama.ai/mcp/servers/AtomikSage/net-admin-mcp/badges/card.svg?v=1.2.0)](https://glama.ai/mcp/servers/AtomikSage/net-admin-mcp)
 [![Net Admin MCP server](https://mcprush.com/badge/net-admin-mcp/card.svg)](https://mcprush.com/to/net-admin-mcp?ref=badge)
 
 [![CI](https://github.com/AtomikSage/net-admin-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/AtomikSage/net-admin-mcp/actions/workflows/ci.yml)
