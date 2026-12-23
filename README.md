@@ -1,7 +1,5 @@
 # net-admin-mcp
 
-[![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-atomiksage-net-admin-mcp-34f06bb0/badge.svg)](https://www.tensorblock.co/mcp/servers/github-atomiksage-net-admin-mcp-34f06bb0)
-
 [![net-admin-mcp MCP server - quality and maintenance score on Glama](https://glama.ai/mcp/servers/AtomikSage/net-admin-mcp/badges/card.svg)](https://glama.ai/mcp/servers/AtomikSage/net-admin-mcp)
 [![Net Admin MCP server](https://mcprush.com/badge/net-admin-mcp/card.svg)](https://mcprush.com/to/net-admin-mcp?ref=badge)
 
@@ -10,6 +8,7 @@
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-lightgrey.svg)](https://github.com/AtomikSage/net-admin-mcp)
 [![Listed on mcpservers.org](https://mcpservers.org/badge.svg)](https://mcpservers.org/servers/atomiksage/net-admin-mcp)
+[![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-atomiksage-net-admin-mcp-34f06bb0/badge.svg)](https://www.tensorblock.co/mcp/servers/github-atomiksage-net-admin-mcp-34f06bb0)
 
 **MCP server that gives AI agents real network-diagnostics powers.** Ping, port checks and scans, DNS queries and provider benchmarks, speed test, SSL certificate inspection, traceroute, subnet discovery, HTTP checks, WHOIS, Wake-on-LAN and more - all through the Model Context Protocol. Single Python file, **zero dependencies**, standard library only.
 
