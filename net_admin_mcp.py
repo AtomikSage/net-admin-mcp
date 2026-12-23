@@ -37,7 +37,7 @@ IS_WINDOWS = os.name == "nt"
 
 PROTOCOL_VERSION = "2024-11-05"
 SERVER_NAME = "net-admin-mcp"
-SERVER_VERSION = "1.1.0"
+SERVER_VERSION = "1.2.0"
 
 
 def require_windows():
@@ -708,6 +708,227 @@ def tool_flush_dns(args=None):
     return text_result("DNS-кеш сброшен\n" + out.strip()[:300])
 
 
+def _is_loopback_endpoint(addr):
+    host = addr.rsplit(":", 1)[0].strip("[]")
+    return host.startswith("127.") or host == "::1"
+
+
+def tool_active_connections(args):
+    limit = max(1, min(int(args.get("limit", 30)), 500))
+    include_loopback = bool(args.get("include_loopback", False))
+    conns = []  # list of (local, remote, pid, proc_name)
+
+    if IS_WINDOWS:
+        out, err, code = run_hidden(["netstat", "-ano"], timeout=30)
+        if code != 0 and not out.strip():
+            return err_result("netstat failed: " + err.strip()[:200])
+        pid_names = {}
+        try:
+            tl, _, tl_code = run_hidden(["tasklist", "/fo", "csv", "/nh"], timeout=30)
+            if tl_code == 0:
+                for line in tl.splitlines():
+                    parts = [p.strip('"') for p in line.split('","')]
+                    if len(parts) >= 2 and parts[1].isdigit():
+                        pid_names[parts[1]] = parts[0]
+        except Exception:
+            pass
+        for line in out.splitlines():
+            m = re.match(r"\s*TCP\s+(\S+)\s+(\S+)\s+(\S+)\s+(\d+)\s*$", line, re.IGNORECASE)
+            if m and m.group(3).upper() in ("ESTABLISHED", "УСТАНОВЛЕНО"):
+                pid = m.group(4)
+                conns.append((m.group(1), m.group(2), pid,
+                              pid_names.get(pid, "pid " + pid)))
+    elif platform.system() == "Darwin":
+        parsed = False
+        try:
+            out, err, code = run_hidden(["lsof", "-nP", "-iTCP", "-sTCP:ESTABLISHED"], timeout=30)
+            for line in out.splitlines()[1:]:
+                parts = line.split()
+                if len(parts) >= 9 and "->" in parts[-1]:
+                    local, _, remote = parts[-1].rpartition("->")
+                    conns.append((local, remote, parts[1], parts[0]))
+                    parsed = True
+        except Exception:
+            pass
+        if not parsed:
+            out, err, code = run_hidden(["netstat", "-anv", "-p", "tcp"], timeout=30)
+            for line in out.splitlines():
+                m = re.match(r"\s*tcp\d*\s+\d+\s+\d+\s+(\S+)\s+(\S+)\s+ESTABLISHED", line)
+                if m:
+                    # macOS netstat writes port as the last dot-separated octet
+                    def split_hp(ep):
+                        h, _, p = ep.rpartition(".")
+                        return f"{h}:{p}"
+                    conns.append((split_hp(m.group(1)), split_hp(m.group(2)), "", "?"))
+    else:
+        out, err, code = run_hidden(["ss", "-tnp", "state", "established"], timeout=30)
+        if code == 0 and out.strip():
+            for line in out.splitlines():
+                m = re.match(r"\s*ESTAB\s+\d+\s+\d+\s+(\S+)\s+(\S+)(.*)$", line)
+                if not m:
+                    continue
+                proc = ""
+                pid = ""
+                pm = re.search(r'\(\("([^"]+)",pid=(\d+)', m.group(3))
+                if pm:
+                    proc, pid = pm.group(1), pm.group(2)
+                conns.append((m.group(1), m.group(2), pid, proc or ("pid " + pid if pid else "?")))
+        else:
+            out, err, code = run_hidden(["netstat", "-tnp"], timeout=30)
+            if code != 0 and not out.strip():
+                return err_result("Neither 'ss' nor 'netstat' is available: " + err.strip()[:200])
+            for line in out.splitlines():
+                m = re.match(r"\s*tcp\d*\s+\d+\s+\d+\s+(\S+)\s+(\S+)\s+ESTABLISHED\s+(\S+)", line)
+                if m:
+                    proc_pid = m.group(3)
+                    pid, _, proc = proc_pid.partition("/")
+                    conns.append((m.group(1), m.group(2), pid if pid.isdigit() else "",
+                                  proc or "?"))
+
+    if not include_loopback:
+        conns = [c for c in conns if not (_is_loopback_endpoint(c[0]) and _is_loopback_endpoint(c[1]))]
+    if not conns:
+        return text_result("No established TCP connections found"
+                           + ("" if include_loopback else " (loopback hidden)"))
+
+    groups = {}
+    for local, remote, pid, proc in conns:
+        key = f"{proc}" + (f" (pid {pid})" if pid else "")
+        groups.setdefault(key, []).append((local, remote))
+    total = len(conns)
+    shown = 0
+    lines = [f"Active TCP connections (ESTABLISHED): {total}"
+             + ("" if include_loopback else ", loopback hidden"),
+             "Grouped by process:"]
+    for key in sorted(groups, key=lambda k: -len(groups[k])):
+        if shown >= limit:
+            break
+        lines.append(f"  {key} - {len(groups[key])} connection(s):")
+        for local, remote in groups[key]:
+            if shown >= limit:
+                break
+            lines.append(f"    {local}  ->  {remote}")
+            shown += 1
+    if total > shown:
+        lines.append(f"  ... and {total - shown} more (raise 'limit' to see them)")
+    return text_result("\n".join(lines))
+
+
+def tool_route_table(args=None):
+    system = platform.system()
+    if IS_WINDOWS:
+        out, err, code = run_hidden(["route", "print", "-4"], timeout=30)
+        if code != 0 and not out.strip():
+            return err_result("'route print' failed: " + err.strip()[:200])
+        routes = []
+        in_routes = False
+        for line in out.splitlines():
+            if re.search(r"active routes|активные маршруты", line, re.IGNORECASE):
+                in_routes = True
+                continue
+            if in_routes:
+                if re.search(r"persistent routes|постоянные маршруты", line, re.IGNORECASE):
+                    break
+                m = re.match(r"\s*(\d+\.\d+\.\d+\.\d+)\s+(\d+\.\d+\.\d+\.\d+)\s+(\S+)\s+(\d+\.\d+\.\d+\.\d+)\s+(\d+)\s*$", line)
+                if m:
+                    routes.append(m.groups())
+        if not routes:
+            return text_result("Could not parse the routing table. Raw output:\n" + out.strip()[:4000])
+        lines = [f"IPv4 routing table: {len(routes)} active routes (* = default route)",
+                 f"  {'DESTINATION':<15} {'MASK':<15} {'GATEWAY':<18} {'INTERFACE':<15} METRIC"]
+        for dest, mask, gw, iface, metric in routes:
+            default = dest == "0.0.0.0" and mask == "0.0.0.0"
+            mark = "*" if default else " "
+            lines.append(f"{mark} {dest:<15} {mask:<15} {gw:<18} {iface:<15} {metric}"
+                         + ("  <- DEFAULT ROUTE" if default else ""))
+        return text_result("\n".join(lines))
+    elif system == "Darwin":
+        out, err, code = run_hidden(["netstat", "-rn", "-f", "inet"], timeout=30)
+        if code != 0 and not out.strip():
+            return err_result("'netstat -rn' failed: " + err.strip()[:200])
+        lines = ["IPv4 routing table (netstat -rn -f inet):"]
+        for line in out.splitlines():
+            if not line.strip():
+                continue
+            lines.append(("* " if line.split()[0] == "default" else "  ") + line)
+        return text_result("\n".join(lines)[:5000])
+    else:
+        try:
+            out, err, code = run_hidden(["ip", "route"], timeout=30)
+        except FileNotFoundError:
+            return err_result("The 'ip' command is not available on this system")
+        if code != 0 and not out.strip():
+            return err_result("'ip route' failed: " + err.strip()[:200])
+        lines = ["IPv4 routing table (ip route):"]
+        for line in out.splitlines():
+            if not line.strip():
+                continue
+            lines.append(("* " if line.startswith("default") else "  ") + line)
+        return text_result("\n".join(lines))
+
+
+def tool_firewall_status(args=None):
+    system = platform.system()
+    if IS_WINDOWS:
+        out, err, code = run_hidden(["netsh", "advfirewall", "show", "allprofiles"], timeout=30)
+        if code != 0 and not out.strip():
+            return err_result("netsh advfirewall failed (admin rights may be required): "
+                              + (err.strip() or out.strip())[:200])
+        profiles = []
+        name = None
+        for line in out.splitlines():
+            m = re.match(r"\s*(.+?)\s+(?:profile\s+)?settings\s*:", line, re.IGNORECASE) or \
+                re.match(r"\s*параметры\s+(.+?)\s*:?\s*$", line, re.IGNORECASE)
+            if m:
+                name = m.group(1).strip()
+                continue
+            if name and re.match(r"\s*(state|состояние)\s+", line, re.IGNORECASE):
+                val = line.split()[-1].upper()
+                on = val.startswith("ВКЛ") or "ON" in val
+                profiles.append((name, "ON" if on else "OFF"))
+                name = None
+        if not profiles:
+            return text_result("Could not parse netsh output. Raw output:\n" + out.strip()[:3000])
+        lines = ["Windows Firewall status (netsh advfirewall):"]
+        for pname, state in profiles:
+            lines.append(f"  {pname:<20} {state}")
+        enabled = sum(1 for _, s in profiles if s == "ON")
+        lines.append(f"Summary: {enabled}/{len(profiles)} profiles enabled")
+        return text_result("\n".join(lines))
+    elif system == "Darwin":
+        try:
+            out, err, code = run_hidden(
+                ["/usr/libexec/ApplicationFirewall/socketfilterfw", "--getglobalstate"], timeout=20)
+        except FileNotFoundError:
+            return err_result("socketfilterfw not found (ApplicationFirewall is unavailable)")
+        body = (out + "\n" + err).strip()
+        if not body:
+            return err_result("socketfilterfw returned no output (check permissions)")
+        return text_result("macOS Application Firewall:\n" + body)
+    else:
+        try:
+            out, err, code = run_hidden(["ufw", "status"], timeout=20)
+            if code == 0 and out.strip():
+                return text_result("Linux firewall (ufw status):\n" + out.strip()[:3000])
+        except FileNotFoundError:
+            pass
+        try:
+            out, err, code = run_hidden(["iptables", "-L", "-n"], timeout=20)
+        except FileNotFoundError:
+            return err_result("Neither 'ufw' nor 'iptables' is available on this system")
+        if code != 0:
+            return err_result("iptables failed (root rights may be required): " + err.strip()[:200])
+        lines = ["Linux firewall (iptables -L -n, first chains):"]
+        count = 0
+        for line in out.splitlines():
+            if line.startswith("Chain") or count < 40:
+                lines.append(line)
+                count += 1
+            else:
+                break
+        return text_result("\n".join(lines))
+
+
 # --------------------------------------------------------------------------- #
 #  OUI table: first 3 bytes of a MAC -> vendor (compact list of common ones)
 # --------------------------------------------------------------------------- #
@@ -991,6 +1212,14 @@ TOOLS = [
      "inputSchema": {"type": "object", "properties": {}}},
     {"name": "open_ports", "description": "List listening TCP ports on THIS machine with local address and owning process PID (netstat -ano on Windows, ss -tlnp on Linux). Use to find what occupies a port or audit exposed services; for checking REMOTE hosts use port_check or port_scan. Output: up to 80 netstat/ss lines.",
      "inputSchema": {"type": "object", "properties": {}}},
+    {"name": "active_connections", "description": "List live ESTABLISHED TCP connections of THIS machine - local address:port to remote address:port with PID and process name - grouped by process. Cross-platform: netstat -ano + tasklist on Windows, ss -tnp (netstat -tnp fallback) on Linux, lsof (netstat -anv fallback) on macOS. Answers 'what is this PC talking to right now?' and 'which process holds the connection to X?' - unlike open_ports, which shows LISTENING sockets (services waiting for clients), this shows active conversations initiated by or accepted into running processes. Loopback-to-loopback noise is hidden unless include_loopback is true. Output: per-process groups with connection lines, capped at 'limit' entries (default 30); missing system tools return a clear error instead of failing.",
+     "inputSchema": {"type": "object", "properties": {
+         "limit": {"type": "number", "description": "max connection lines to show (default 30, max 500)"},
+         "include_loopback": {"type": "boolean", "description": "also show loopback-to-loopback connections (default false)"}}}},
+    {"name": "route_table", "description": "Show this machine's IPv4 routing table: destination/prefix, netmask, gateway, interface and metric, with the default route explicitly marked (* and '<- DEFAULT ROUTE'). Cross-platform: parses 'route print -4' on Windows, 'ip route' on Linux and 'netstat -rn -f inet' on macOS. Use to find which gateway traffic actually takes, debug VPN or multi-homed routing problems, or check the metric priority of competing routes; for the path to one specific host use traceroute, for adapter IP config use network_interfaces (any OS) or network_info (Windows). Output: an aligned route list; unparseable or missing system tools return a clear message.",
+     "inputSchema": {"type": "object", "properties": {}}},
+    {"name": "firewall_status", "description": "Report whether the host firewall is enabled, per profile. Windows: 'netsh advfirewall show allprofiles' parsed into per-profile (Domain/Private/Public) ON/OFF lines plus a summary. Linux: 'ufw status' when ufw exists, otherwise the first chains and policies of 'iptables -L -n'. macOS: ApplicationFirewall global state via socketfilterfw. Use when an app cannot accept or make connections and the user asks 'is the firewall on?' or 'is something blocking this?'; for open listening ports use open_ports, for active sessions use active_connections. Never fails hard: missing tools or insufficient rights return an explanatory message.",
+     "inputSchema": {"type": "object", "properties": {}}},
     {"name": "set_dns", "description": "Windows only. Set primary (and optional secondary) DNS server on a network adapter by its name from network_info, then flush the DNS cache. Requires administrator rights. Use after dns_test shows a faster resolver; to revert, set the adapter back to DHCP via netsh.",
      "inputSchema": {"type": "object", "properties": {
          "adapter": {"type": "string", "description": "adapter name from network_info, e.g. Ethernet"},
@@ -1039,6 +1268,9 @@ _ANNOTATIONS = {
     "wifi_passwords": {"readOnlyHint": True, "destructiveHint": False},
     "network_info": {"readOnlyHint": True, "destructiveHint": False},
     "open_ports": {"readOnlyHint": True, "destructiveHint": False},
+    "active_connections": {"readOnlyHint": True, "destructiveHint": False},
+    "route_table": {"readOnlyHint": True, "destructiveHint": False},
+    "firewall_status": {"readOnlyHint": True, "destructiveHint": False},
     "set_dns": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True},
     "flush_dns": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True},
     "arp_table": {"readOnlyHint": True, "destructiveHint": False},
@@ -1073,6 +1305,9 @@ HANDLERS = {
     "wifi_passwords": tool_wifi_passwords,
     "network_info": tool_network_info,
     "open_ports": tool_open_ports,
+    "active_connections": tool_active_connections,
+    "route_table": tool_route_table,
+    "firewall_status": tool_firewall_status,
     "set_dns": tool_set_dns,
     "flush_dns": tool_flush_dns,
     "arp_table": tool_arp_table,

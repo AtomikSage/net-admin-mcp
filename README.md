@@ -18,9 +18,9 @@ Works with Claude Desktop, Cursor, and any MCP-compatible client.
 
 ## Why
 
-AI agents can write code, but when a user asks "is the site down or is it me?", "which DNS is fastest here?" or "what's on my network?" - they need real network tools. This server gives them 27 diagnostics that run in milliseconds and require nothing but Python 3.10+.
+AI agents can write code, but when a user asks "is the site down or is it me?", "which DNS is fastest here?" or "what's on my network?" - they need real network tools. This server gives them 30 diagnostics that run in milliseconds and require nothing but Python 3.10+.
 
-## Tools (27)
+## Tools (30)
 
 | Tool | What it does |
 |---|---|
@@ -49,6 +49,9 @@ AI agents can write code, but when a user asks "is the site down or is it me?", 
 | `wifi_passwords` 🪟 | recover saved Wi-Fi passwords |
 | `network_info` 🪟 | full adapter config (ipconfig /all) |
 | `open_ports` | listening ports with owning PID |
+| `active_connections` | live ESTABLISHED TCP connections grouped by process (PID + name) |
+| `route_table` | IPv4 routing table with the default route marked |
+| `firewall_status` | firewall on/off per profile (netsh / ufw / iptables / socketfilterfw) |
 | `set_dns` 🪟 | set adapter DNS servers |
 | `flush_dns` | flush DNS cache |
 
@@ -72,7 +75,7 @@ AI agents can write code, but when a user asks "is the site down or is it me?", 
 
 For **Cursor** (`~/.cursor/mcp.json`) the same block goes under `"mcpServers"`.
 
-3. Restart the client. Done - the agent now has 27 network tools.
+3. Restart the client. Done - the agent now has 30 network tools.
 
 ## Examples
 
@@ -85,12 +88,14 @@ Ask your agent:
 - "Who owns this suspicious IP?" -> `ip_info` + `reverse_dns` + `whois`
 - "Has my DNS change propagated yet?" -> `dns_propagation`
 - "What devices has this machine been talking to?" -> `arp_table`
+- "What is this PC connected to right now?" -> `active_connections`
+- "Is the firewall on? Which gateway does my traffic use?" -> `firewall_status` + `route_table`
 - "Is this API endpoint slow?" -> `http_benchmark`
 - "I forgot my Wi-Fi password" -> `wifi_passwords`
 
 ## Safety
 
-Read-only by default: 24 of 27 tools change nothing on the system. The three mutating tools (`set_dns`, `flush_dns`, `wake_on_lan`) are idempotent and marked with MCP annotations. All scanning tools have built-in limits (threads, deadlines, caps).
+Read-only by default: 27 of 30 tools change nothing on the system. The three mutating tools (`set_dns`, `flush_dns`, `wake_on_lan`) are idempotent and marked with MCP annotations. All scanning tools have built-in limits (threads, deadlines, caps).
 
 ## Related projects
 
@@ -108,7 +113,7 @@ Read-only by default: 24 of 27 tools change nothing on the system. The three mut
 
 1. Скачайте `net_admin_mcp.py`
 2. Добавьте в конфиг клиента (пример для Claude Desktop выше в английской части)
-3. Перезапустите клиент - у агента появилось 27 сетевых инструментов
+3. Перезапустите клиент - у агента появилось 30 сетевых инструментов
 
 ## Примеры запросов
 
@@ -118,12 +123,14 @@ Read-only by default: 24 of 27 tools change nothing on the system. The three mut
 - «Когда истекает сертификат?» -> `ssl_check`
 - «Обновились ли DNS-записи после смены?» -> `dns_propagation`
 - «С какими устройствами общался этот компьютер?» -> `arp_table`
+- «С чем этот компьютер соединён прямо сейчас?» -> `active_connections`
+- «Фаервол включён? Через какой шлюз идёт трафик?» -> `firewall_status` + `route_table`
 - «API отвечает медленно?» -> `http_benchmark`
 - «Забыл пароль от Wi-Fi» -> `wifi_passwords`
 
 ## Безопасность
 
-24 из 27 инструментов - только чтение. Три изменяющих (`set_dns`, `flush_dns`, `wake_on_lan`) идемпотентны и помечены MCP-аннотациями. Все сканеры имеют встроенные лимиты.
+27 из 30 инструментов - только чтение. Три изменяющих (`set_dns`, `flush_dns`, `wake_on_lan`) идемпотентны и помечены MCP-аннотациями. Все сканеры имеют встроенные лимиты.
 
 ## License
 
