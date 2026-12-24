@@ -37,7 +37,7 @@ IS_WINDOWS = os.name == "nt"
 
 PROTOCOL_VERSION = "2024-11-05"
 SERVER_NAME = "net-admin-mcp"
-SERVER_VERSION = "1.2.0"
+SERVER_VERSION = "1.3.0"
 
 
 def require_windows():
@@ -629,11 +629,36 @@ def tool_whois(args):
 
 
 def tool_wifi_scan(args=None):
-    require_windows()
-    out, err, code = run_hidden(["netsh", "wlan", "show", "networks", "mode=bssid"], timeout=20)
-    if code != 0 or not out.strip():
-        return err_result("Wi-Fi адаптер не найден или выключен")
-    return text_result(out.strip()[:6000])
+    system = platform.system()
+    if IS_WINDOWS:
+        out, err, code = run_hidden(["netsh", "wlan", "show", "networks", "mode=bssid"], timeout=20)
+        if code != 0 or not out.strip():
+            return err_result("Wi-Fi адаптер не найден или выключен")
+        return text_result(out.strip()[:6000])
+    if system == "Darwin":
+        try:
+            out, err, code = run_hidden(
+                ["/System/Library/PrivateFrameworks/Apple80211.framework/"
+                 "Versions/Current/Resources/airport", "-s"], timeout=30)
+        except FileNotFoundError:
+            out, code = "", -1
+        if code == 0 and out.strip():
+            return text_result("Wi-Fi сети поблизости (macOS, airport -s):\n"
+                               + out.strip()[:6000])
+        try:
+            out2, err2, code2 = run_hidden(["wdutil", "info"], timeout=30)
+        except FileNotFoundError:
+            out2, code2 = "", -1
+        if code2 == 0 and out2.strip():
+            return text_result(
+                "Утилита airport удалена из этой версии macOS; показан вывод "
+                "'wdutil info' — только ТЕКУЩАЯ сеть (полный скан требует sudo):\n"
+                + out2.strip()[:6000])
+        return err_result(
+            "Не удалось выполнить Wi-Fi scan на macOS: утилита airport удалена "
+            "начиная с macOS 15, а 'wdutil info' недоступен или требует sudo "
+            "для полного сканирования. На macOS без sudo видна только текущая сеть.")
+    return err_result("Wi-Fi scan поддерживается только на Windows и macOS")
 
 
 def tool_wifi_passwords(args=None):
@@ -1122,6 +1147,216 @@ def tool_http_benchmark(args):
     return text_result("\n".join(lines))
 
 
+def tool_port_watch(args):
+    host = args.get("host", "").strip()
+    port = int(args.get("port", 0) or 0)
+    if not host or not port:
+        return err_result("Нужны host и port")
+    interval = max(1, min(float(args.get("interval", 2)), 30))
+    budget = max(5, min(float(args.get("timeout", 30)), 300))
+    deadline = time.monotonic() + budget
+    probe_timeout = min(interval, 5)
+
+    def probe():
+        try:
+            with socket.create_connection((host, port), timeout=probe_timeout):
+                return True
+        except OSError:
+            return False
+
+    state = probe()
+    t0 = time.monotonic()
+    lines = [f"Наблюдение за {host}:{port} (интервал {interval:.0f} с, лимит {budget:.0f} с)",
+             f"  [{time.strftime('%H:%M:%S')}] начальное состояние: "
+             + ("ОТКРЫТ" if state else "ЗАКРЫТ")]
+    transitions = 0
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(interval, remaining))
+        new_state = probe()
+        if new_state != state:
+            transitions += 1
+            lines.append(f"  [{time.strftime('%H:%M:%S')}] переход: "
+                         + ("ЗАКРЫТ -> ОТКРЫТ" if new_state else "ОТКРЫТ -> ЗАКРЫТ"))
+            state = new_state
+    duration = time.monotonic() - t0
+    if transitions:
+        lines.append(f"Итог: {transitions} переходов, конечное состояние: "
+                     + ("ОТКРЫТ" if state else "ЗАКРЫТ"))
+    else:
+        lines.append("Итог: состояние не менялось, конечное состояние: "
+                     + ("ОТКРЫТ" if state else "ЗАКРЫТ"))
+    lines.append(f"Наблюдение длилось {duration:.1f} с")
+    return text_result("\n".join(lines))
+
+
+# --------------------------------------------------------------------------- #
+#  mDNS (RFC 6762) - minimal stdlib implementation
+# --------------------------------------------------------------------------- #
+_MDNS_ADDR = ("224.0.0.251", 5353)
+
+
+def _mdns_encode_name(name):
+    """Wire-format a domain name as length-prefixed labels."""
+    return b"".join(bytes([len(p)]) + p.encode("ascii", "replace")
+                    for p in name.strip(".").split(".") if p) + b"\x00"
+
+
+def _mdns_decode_name(data, off):
+    """Decode a (possibly compressed) domain name. Returns (name, end_offset)."""
+    labels = []
+    jumped = False
+    end = off
+    for _ in range(64):  # pointer-loop guard
+        if off >= len(data):
+            break
+        ln = data[off]
+        if ln == 0:
+            if not jumped:
+                end = off + 1
+            break
+        if ln & 0xC0 == 0xC0:
+            if off + 1 >= len(data):
+                break
+            ptr = struct.unpack(">H", data[off:off + 2])[0] & 0x3FFF
+            if not jumped:
+                end = off + 2
+            off = ptr
+            jumped = True
+            continue
+        labels.append(data[off + 1:off + 1 + ln].decode("utf-8", "replace"))
+        off += 1 + ln
+        if not jumped:
+            end = off
+    return ".".join(labels), end
+
+
+def _mdns_parse(data):
+    """Parse a DNS message; return dict with ptrs/srvs/addrs lists."""
+    found = {"ptrs": [], "srvs": [], "addrs": {}}
+    if len(data) < 12:
+        return found
+    qd, an, ns, ar = struct.unpack(">4H", data[4:12])
+    off = 12
+    try:
+        for _ in range(qd):
+            _, off = _mdns_decode_name(data, off)
+            off += 4
+        for _ in range(an + ns + ar):
+            name, off = _mdns_decode_name(data, off)
+            if off + 10 > len(data):
+                break
+            rtype, _rclass, _ttl, rdlen = struct.unpack(">HHIH", data[off:off + 10])
+            rdata_off = off + 10
+            off = rdata_off + rdlen
+            if off > len(data):
+                break
+            if rtype == 12:  # PTR
+                target, _ = _mdns_decode_name(data, rdata_off)
+                if target:
+                    found["ptrs"].append((name, target))
+            elif rtype == 33 and rdlen >= 7:  # SRV
+                port = struct.unpack(">H", data[rdata_off + 4:rdata_off + 6])[0]
+                target, _ = _mdns_decode_name(data, rdata_off + 6)
+                if target:
+                    found["srvs"].append((name, target, port))
+            elif rtype == 1 and rdlen == 4:  # A
+                found["addrs"][name] = socket.inet_ntoa(data[rdata_off:rdata_off + 4])
+            elif rtype == 28 and rdlen == 16:  # AAAA
+                found["addrs"].setdefault(name, socket.inet_ntop(
+                    socket.AF_INET6, data[rdata_off:rdata_off + 16]))
+    except (IndexError, struct.error):
+        pass
+    return found
+
+
+def tool_mdns_discover(args):
+    timeout = max(2, min(int(args.get("timeout", 5)), 30))
+    service = (args.get("service") or "_services._dns-sd._udp.local").strip()
+    if not service:
+        service = "_services._dns-sd._udp.local"
+
+    header = struct.pack(">6H", 0, 0, 1, 0, 0, 0)
+    question = _mdns_encode_name(service) + struct.pack(">HH", 12, 1)  # PTR, IN
+    packet = header + question
+
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    except OSError:
+        pass
+    try:
+        sock.bind(("", 5353))
+    except OSError:
+        pass  # cannot join 5353 - keep receiving on the ephemeral port
+    sock.settimeout(0.5)
+
+    ptrs, srvs, addrs = [], [], {}
+    deadline = time.monotonic() + timeout
+    try:
+        try:
+            sock.sendto(packet, _MDNS_ADDR)
+        except OSError:
+            pass
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            sock.settimeout(min(0.5, remaining))
+            try:
+                data, _ = sock.recvfrom(65535)
+            except socket.timeout:
+                continue
+            parsed = _mdns_parse(data)
+            ptrs.extend(parsed["ptrs"])
+            srvs.extend(parsed["srvs"])
+            addrs.update(parsed["addrs"])
+    finally:
+        sock.close()
+
+    # group service instances by service type
+    groups = {}
+    for qname, target in ptrs:
+        if qname.endswith(".local"):
+            groups.setdefault(qname, set()).add(target)
+    srv_map = {}
+    for name, host, port in srvs:
+        srv_map[name] = (host, port)
+
+    if not groups and not srv_map and not addrs:
+        return text_result(
+            f"mDNS: за {timeout} с никто не ответил на запрос «{service}» "
+            "(224.0.0.251:5353). Возможно, multicast фильтруется в этой сети "
+            "или поблизости нет mDNS-устройств.")
+
+    lines = [f"mDNS discovery: «{service}» ({timeout} с)"]
+    if groups:
+        lines.append("Найденные сервисы:")
+        for stype in sorted(groups):
+            lines.append(f"  {stype}:")
+            for inst in sorted(groups[stype]):
+                extra = ""
+                if inst in srv_map:
+                    host, port = srv_map[inst]
+                    ip = addrs.get(host, "")
+                    extra = f"  ->  {host}:{port}" + (f" ({ip})" if ip else "")
+                lines.append(f"    {inst}{extra}")
+    loose = {n: hp for n, hp in srv_map.items()
+             if not any(n in s for s in groups.values())}
+    if loose:
+        lines.append("SRV-записи:")
+        for name, (host, port) in sorted(loose.items()):
+            ip = addrs.get(host, "")
+            lines.append(f"  {name} -> {host}:{port}" + (f" ({ip})" if ip else ""))
+    if addrs:
+        lines.append("Адреса хостов:")
+        for name, ip in sorted(addrs.items()):
+            lines.append(f"  {name} -> {ip}")
+    return text_result("\n".join(lines))
+
+
 # --------------------------------------------------------------------------- #
 #  tools schema
 # --------------------------------------------------------------------------- #
@@ -1204,7 +1439,7 @@ TOOLS = [
      "inputSchema": {"type": "object", "properties": {
          "query": {"type": "string", "description": "domain or IP, e.g. example.com"}},
          "required": ["query"]}},
-    {"name": "wifi_scan", "description": "Windows only. Scan nearby Wi-Fi networks and report SSID, signal strength, channel, band and authentication per BSSID (netsh wlan show networks mode=bssid). Requires a Wi-Fi adapter - returns a clear error on desktops without one. Output mirrors the netsh layout, one block per network.",
+    {"name": "wifi_scan", "description": "Scan nearby Wi-Fi networks and report SSID, signal strength, channel, band and authentication per BSSID. Windows: 'netsh wlan show networks mode=bssid'. macOS: the legacy 'airport -s' utility, falling back to 'wdutil info' - note that on modern macOS (15+) airport was removed and, without sudo, wdutil only exposes the CURRENT network, not a full scan. Use when the user asks which Wi-Fi networks are in range; for saved Wi-Fi passwords use wifi_passwords (Windows). Do NOT use for discovering wired LAN devices - use subnet_scan or arp_table. Returns: the raw scan output (one block per network on Windows, one line per BSSID on macOS); a clear error when there is no Wi-Fi adapter, and an explanation of macOS scanning limitations on Linux or when both macOS utilities are unavailable.",
      "inputSchema": {"type": "object", "properties": {}}},
     {"name": "wifi_passwords", "description": "Windows only. Recover saved Wi-Fi network passwords from Windows profiles using netsh wlan show profile with key=clear, listing every saved SSID with its authentication type and stored plaintext password. Use when the machine owner forgot their Wi-Fi password; for nearby networks in range use wifi_scan instead. Sensitive: show results only to the machine owner. Requires a Wi-Fi adapter - returns a clear error when none is present or no profiles are saved.",
      "inputSchema": {"type": "object", "properties": {}}},
@@ -1242,6 +1477,17 @@ TOOLS = [
          "method": {"type": "string", "enum": ["HEAD", "GET"], "description": "HTTP method (default HEAD - lightweight, no body)"},
          "timeout": {"type": "number", "description": "per-request timeout in seconds (default 10)"}},
          "required": ["url"]}},
+    {"name": "port_watch", "description": "Watch a single TCP port on a host for state changes by probing it every 'interval' seconds until the 'timeout' budget expires. This is a BOUNDED blocking watch: the tool call blocks for up to 'timeout' seconds (default 30, max 300) and then reports everything it saw. Use to monitor a service while it is being deployed, restarted or failover-tested - e.g. confirm a web server actually goes down and comes back during a restart. Do NOT use for a one-off connectivity check - use port_check instead; do NOT use for long-term or unattended monitoring - use an external watchdog/monitoring system for that. Returns: the initial state (open/closed), one timestamped (HH:MM:SS) line per open<->closed transition, a final summary ('состояние не менялось' or the number of transitions) with the final state and total watch duration; an error when host or port is missing.",
+     "inputSchema": {"type": "object", "properties": {
+         "host": {"type": "string", "description": "IP or hostname to watch"},
+         "port": {"type": "number", "description": "TCP port number, e.g. 80"},
+         "interval": {"type": "number", "description": "seconds between probes (default 2, clamped 1-30)"},
+         "timeout": {"type": "number", "description": "total watch budget in seconds - the call blocks this long (default 30, clamped 5-300)"}},
+         "required": ["host", "port"]}},
+    {"name": "mdns_discover", "description": "Discover mDNS/Bonjour services on the local network by sending a raw DNS PTR query to the multicast group 224.0.0.251:5353 and collecting responses for 'timeout' seconds - no port scanning needed. By default queries '_services._dns-sd._udp.local' to enumerate all advertised service types; pass a specific type like '_http._tcp.local' or '_ipp._tcp.local' to find instances of it (printers, AirPlay, Chromecast, HTTP devices). Use to find devices that announce themselves on the LAN. Do NOT use for host discovery by IP range - use subnet_scan; do NOT use for internet-wide queries - mDNS only sees the local broadcast domain (link-local multicast does not cross routers/VLANs). Returns: discovered service instance names grouped by service type, with host:port from SRV records and resolved IPv4/IPv6 addresses where advertised; on timeout with no responders, an honest message that multicast may be filtered on this network.",
+     "inputSchema": {"type": "object", "properties": {
+         "timeout": {"type": "number", "description": "seconds to listen for responses (default 5, clamped 2-30)"},
+         "service": {"type": "string", "description": "service type to query, e.g. _http._tcp.local (default _services._dns-sd._udp.local = enumerate all types)"}}}},
 ]
 
 # MCP annotations: помогают клиенту понять безопасность инструментов
@@ -1276,6 +1522,8 @@ _ANNOTATIONS = {
     "arp_table": {"readOnlyHint": True, "destructiveHint": False},
     "dns_propagation": {"readOnlyHint": True, "destructiveHint": False},
     "http_benchmark": {"readOnlyHint": True, "destructiveHint": False},
+    "port_watch": {"readOnlyHint": True, "destructiveHint": False},
+    "mdns_discover": {"readOnlyHint": True, "destructiveHint": False},
 }
 
 for _tool in TOOLS:
@@ -1313,6 +1561,8 @@ HANDLERS = {
     "arp_table": tool_arp_table,
     "dns_propagation": tool_dns_propagation,
     "http_benchmark": tool_http_benchmark,
+    "port_watch": tool_port_watch,
+    "mdns_discover": tool_mdns_discover,
 }
 
 

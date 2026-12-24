@@ -1,6 +1,6 @@
 # net-admin-mcp
 
-[![net-admin-mcp MCP server - quality and maintenance score on Glama](https://glama.ai/mcp/servers/AtomikSage/net-admin-mcp/badges/card.svg?v=1.2.0)](https://glama.ai/mcp/servers/AtomikSage/net-admin-mcp)
+[![net-admin-mcp MCP server - quality and maintenance score on Glama](https://glama.ai/mcp/servers/AtomikSage/net-admin-mcp/badges/card.svg?v=1.3.0)](https://glama.ai/mcp/servers/AtomikSage/net-admin-mcp)
 [![Net Admin MCP server](https://mcprush.com/badge/net-admin-mcp/card.svg)](https://mcprush.com/to/net-admin-mcp?ref=badge)
 
 [![CI](https://github.com/AtomikSage/net-admin-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/AtomikSage/net-admin-mcp/actions/workflows/ci.yml)
@@ -18,14 +18,15 @@ Works with Claude Desktop, Cursor, and any MCP-compatible client.
 
 ## Why
 
-AI agents can write code, but when a user asks "is the site down or is it me?", "which DNS is fastest here?" or "what's on my network?" - they need real network tools. This server gives them 30 diagnostics that run in milliseconds and require nothing but Python 3.10+.
+AI agents can write code, but when a user asks "is the site down or is it me?", "which DNS is fastest here?" or "what's on my network?" - they need real network tools. This server gives them 32 diagnostics that run in milliseconds and require nothing but Python 3.10+.
 
-## Tools (30)
+## Tools (32)
 
 | Tool | What it does |
 |---|---|
 | `ping_host` | ping any host with latency stats |
 | `port_check` | is a single TCP port open (with latency) |
+| `port_watch` | bounded blocking watch of a TCP port: logs open<->closed transitions during a deploy/restart |
 | `port_scan` | threaded port-range scan (up to 5000 ports) |
 | `public_ip` | external IP, ISP, location |
 | `speed_test` | real download speed via Cloudflare edge |
@@ -39,13 +40,14 @@ AI agents can write code, but when a user asks "is the site down or is it me?", 
 | `ssl_check` | TLS certificate: issuer, expiry, days left, SAN |
 | `subnet_scan` | discover alive hosts on the LAN (auto-detects subnet) |
 | `arp_table` | local ARP cache: IP, MAC, vendor by OUI, dynamic/static |
+| `mdns_discover` | discover mDNS/Bonjour services (printers, AirPlay, Chromecast, HTTP) on the local network - no scanning |
 | `wake_on_lan` | magic packet to wake a PC |
 | `ip_info` | geolocate any IP: ISP, city, coordinates |
 | `network_interfaces` | local IPs + primary outbound IP |
 | `net_quality` | packet loss + jitter + verdict for gaming/calls |
 | `banner_grab` | fingerprint a service on an open port |
 | `whois` | domain/IP ownership, registrar, dates |
-| `wifi_scan` 🪟 | nearby Wi-Fi networks: SSID, signal, channels |
+| `wifi_scan` | nearby Wi-Fi networks: SSID, signal, channels (Windows + macOS, see note below) |
 | `wifi_passwords` 🪟 | recover saved Wi-Fi passwords |
 | `network_info` 🪟 | full adapter config (ipconfig /all) |
 | `open_ports` | listening ports with owning PID |
@@ -56,6 +58,8 @@ AI agents can write code, but when a user asks "is the site down or is it me?", 
 | `flush_dns` | flush DNS cache |
 
 🪟 = Windows-only; everything else runs on Windows, Linux and macOS.
+
+Note: `wifi_scan` now also supports macOS via the legacy `airport -s` utility with a `wdutil info` fallback - but modern macOS (15+) removed `airport`, and without sudo `wdutil` only exposes the CURRENT network, not a full scan.
 
 ## Install
 
@@ -75,7 +79,7 @@ AI agents can write code, but when a user asks "is the site down or is it me?", 
 
 For **Cursor** (`~/.cursor/mcp.json`) the same block goes under `"mcpServers"`.
 
-3. Restart the client. Done - the agent now has 30 network tools.
+3. Restart the client. Done - the agent now has 32 network tools.
 
 ## Examples
 
@@ -95,7 +99,7 @@ Ask your agent:
 
 ## Safety
 
-Read-only by default: 27 of 30 tools change nothing on the system. The three mutating tools (`set_dns`, `flush_dns`, `wake_on_lan`) are idempotent and marked with MCP annotations. All scanning tools have built-in limits (threads, deadlines, caps).
+Read-only by default: 29 of 32 tools change nothing on the system. The three mutating tools (`set_dns`, `flush_dns`, `wake_on_lan`) are idempotent and marked with MCP annotations. All scanning tools have built-in limits (threads, deadlines, caps).
 
 ## Related projects
 
@@ -113,7 +117,48 @@ Read-only by default: 27 of 30 tools change nothing on the system. The three mut
 
 1. Скачайте `net_admin_mcp.py`
 2. Добавьте в конфиг клиента (пример для Claude Desktop выше в английской части)
-3. Перезапустите клиент - у агента появилось 30 сетевых инструментов
+3. Перезапустите клиент - у агента появилось 32 сетевых инструмента
+
+## Инструменты (32)
+
+| Инструмент | Что делает |
+|---|---|
+| `ping_host` | пинг любого хоста со статистикой задержек |
+| `port_check` | открыт ли один TCP-порт (с задержкой) |
+| `port_watch` | ограниченное по времени наблюдение за TCP-портом: фиксирует переходы открыт<->закрыт во время деплоя/перезапуска |
+| `port_scan` | многопоточное сканирование диапазона портов (до 5000) |
+| `public_ip` | внешний IP, провайдер, геолокация |
+| `speed_test` | реальная скорость загрузки через Cloudflare |
+| `dns_test` | замер задержки публичных DNS-провайдеров |
+| `dns_lookup` | сырые DNS-запросы: A/AAAA/MX/TXT/NS/CNAME/SOA/PTR через любой резолвер |
+| `dns_propagation` | резолв имени через 8 публичных резолверов и сравнение ответов |
+| `reverse_dns` | PTR-запись для IP |
+| `traceroute` | путь по хопам с задержками |
+| `http_check` | статус URL, время ответа, заголовки, редиректы |
+| `http_benchmark` | N запросов: min/p50/p95/max/mean, успешность, коды статусов |
+| `ssl_check` | TLS-сертификат: издатель, срок, дни до истечения, SAN |
+| `subnet_scan` | поиск живых хостов в локальной сети |
+| `arp_table` | локальный ARP-кэш: IP, MAC, вендор по OUI |
+| `mdns_discover` | обнаружение mDNS/Bonjour-сервисов (принтеры, AirPlay, Chromecast, HTTP) в локальной сети без сканирования |
+| `wake_on_lan` | magic-пакет для пробуждения ПК |
+| `ip_info` | геолокация любого IP: провайдер, город, координаты |
+| `network_interfaces` | локальные IP + основной исходящий IP |
+| `net_quality` | потери пакетов + джиттер + вердикт для игр/звонков |
+| `banner_grab` | определение сервиса на открытом порту |
+| `whois` | владелец домена/IP, регистратор, даты |
+| `wifi_scan` | Wi-Fi сети поблизости: SSID, сигнал, каналы (Windows + macOS, см. заметку ниже) |
+| `wifi_passwords` 🪟 | восстановление сохранённых паролей Wi-Fi |
+| `network_info` 🪟 | полная конфигурация адаптеров (ipconfig /all) |
+| `open_ports` | слушающие порты с PID процесса |
+| `active_connections` | активные ESTABLISHED TCP-соединения по процессам |
+| `route_table` | таблица маршрутизации IPv4 с отметкой шлюза по умолчанию |
+| `firewall_status` | состояние фаервола по профилям |
+| `set_dns` 🪟 | установка DNS-серверов на адаптере |
+| `flush_dns` | сброс DNS-кэша |
+
+🪟 = только Windows; остальное работает на Windows, Linux и macOS.
+
+Заметка: `wifi_scan` теперь поддерживает macOS через устаревшую утилиту `airport -s` с запасным вариантом `wdutil info` — но в современных macOS (15+) `airport` удалён, а `wdutil` без sudo показывает только ТЕКУЩУЮ сеть, а не полный скан.
 
 ## Примеры запросов
 
@@ -130,7 +175,7 @@ Read-only by default: 27 of 30 tools change nothing on the system. The three mut
 
 ## Безопасность
 
-27 из 30 инструментов - только чтение. Три изменяющих (`set_dns`, `flush_dns`, `wake_on_lan`) идемпотентны и помечены MCP-аннотациями. Все сканеры имеют встроенные лимиты.
+29 из 32 инструментов - только чтение. Три изменяющих (`set_dns`, `flush_dns`, `wake_on_lan`) идемпотентны и помечены MCP-аннотациями. Все сканеры имеют встроенные лимиты.
 
 ## License
 
