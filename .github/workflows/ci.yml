@@ -41,6 +41,6 @@ jobs:
           assert init["result"]["serverInfo"]["name"] == "net-admin-mcp", init
           tools = call(2, "tools/list")
           count = len(tools["result"]["tools"])
-          assert count == 30, count
+          assert count == 32, count
           proc.kill()
           print(f"smoke test OK: {count} tools")
