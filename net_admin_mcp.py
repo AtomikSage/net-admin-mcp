@@ -37,7 +37,7 @@ IS_WINDOWS = os.name == "nt"
 
 PROTOCOL_VERSION = "2024-11-05"
 SERVER_NAME = "net-admin-mcp"
-SERVER_VERSION = "1.3.0"
+SERVER_VERSION = "1.4.0"
 
 
 def require_windows():
@@ -1357,6 +1357,106 @@ def tool_mdns_discover(args):
     return text_result("\n".join(lines))
 
 
+_SEC_HEADERS = [
+    ("strict-transport-security", "HSTS: принудительный HTTPS"),
+    ("content-security-policy", "CSP: ограничение источников контента"),
+    ("x-frame-options", "защита от clickjacking (или frame-ancestors в CSP)"),
+    ("x-content-type-options", "nosniff: защита от MIME-сниффинга"),
+    ("referrer-policy", "контроль утечки Referer"),
+    ("permissions-policy", "ограничение браузерных API"),
+]
+
+
+def tool_http_security_headers(args):
+    url = args.get("url", "").strip()
+    if not url:
+        return err_result("Укажите url")
+    if not url.startswith(("http://", "https://")):
+        url = "https://" + url
+    req = urllib.request.Request(
+        url, headers={"User-Agent": "net-admin-mcp"}, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=15) as r:
+            headers = {k.lower(): v for k, v in r.headers.items()}
+            final_url = r.geturl()
+            status = r.status
+    except Exception as e:
+        return err_result(f"Запрос не удался: {e}")
+    csp = headers.get("content-security-policy", "")
+    lines = [f"{final_url} (HTTP {status})", ""]
+    present = 0
+    for key, label in _SEC_HEADERS:
+        if key in headers:
+            present += 1
+            val = headers[key]
+            if len(val) > 70:
+                val = val[:67] + "..."
+            lines.append(f"  [+] {key}: {val}")
+        elif key == "x-frame-options" and "frame-ancestors" in csp.lower():
+            present += 1
+            lines.append("  [+] x-frame-options: заменён frame-ancestors в CSP")
+        else:
+            lines.append(f"  [-] {key} - отсутствует ({label})")
+    grade = {6: "A", 5: "B", 4: "C", 3: "D"}.get(present, "F")
+    lines.append("")
+    lines.append(f"Оценка: {grade} ({present}/6 заголовков)")
+    return text_result("\n".join(lines))
+
+
+def tool_email_dns_health(args):
+    domain = args.get("domain", "").strip()
+    if not domain:
+        return err_result("Укажите domain")
+    server = (args.get("server") or "8.8.8.8").strip()
+    lines = [f"{domain} (через {server}):"]
+
+    def query(name, qtype):
+        try:
+            return _dns_query(name, qtype, server=server), None
+        except RuntimeError as e:
+            if "RCODE=3" in str(e):  # NXDOMAIN = записей просто нет
+                return [], None
+            return None, e
+        except Exception as e:
+            return None, e
+
+    mx, mx_err = query(domain, "MX")
+    if mx_err:
+        lines.append(f"MX: ошибка запроса ({mx_err})")
+    elif mx:
+        lines.append(f"MX ({len(mx)}):")
+        lines += ["  " + m for m in mx]
+    else:
+        lines.append("MX: записей нет - домен не принимает почту")
+
+    txts, txt_err = query(domain, "TXT")
+    if txt_err:
+        lines.append(f"SPF: ошибка запроса ({txt_err})")
+    else:
+        spfs = [t for t in txts if t.lower().startswith("v=spf1")]
+        if len(spfs) > 1:
+            lines.append("SPF: ОШИБКА - несколько SPF-записей "
+                         "(по стандарту должна быть одна)")
+            lines.append("  " + spfs[0][:120])
+        elif spfs:
+            lines.append("SPF: " + spfs[0][:120])
+        else:
+            lines.append("SPF: не найден (v=spf1) - спуфинг писем "
+                         "никак не ограничен")
+
+    dtxts, dm_err = query("_dmarc." + domain, "TXT")
+    if dm_err:
+        lines.append(f"DMARC: ошибка запроса ({dm_err})")
+    else:
+        dm = [t for t in dtxts if t.lower().startswith("v=dmarc1")]
+        if dm:
+            lines.append("DMARC: " + dm[0][:120])
+        else:
+            lines.append(f"DMARC: не найден (_dmarc.{domain}) - "
+                         f"политика обработки подделок не задана")
+    return text_result("\n".join(lines))
+
+
 # --------------------------------------------------------------------------- #
 #  tools schema
 # --------------------------------------------------------------------------- #
@@ -1488,6 +1588,15 @@ TOOLS = [
      "inputSchema": {"type": "object", "properties": {
          "timeout": {"type": "number", "description": "seconds to listen for responses (default 5, clamped 2-30)"},
          "service": {"type": "string", "description": "service type to query, e.g. _http._tcp.local (default _services._dns-sd._udp.local = enumerate all types)"}}}},
+    {"name": "http_security_headers", "description": "Grade a website's HTTP security headers: fetches the URL once and checks for Strict-Transport-Security, Content-Security-Policy, X-Frame-Options (frame-ancestors inside CSP counts as a substitute), X-Content-Type-Options, Referrer-Policy and Permissions-Policy, then gives a letter grade A-F. Use for quick security posture checks of your own sites or before trusting a service. Do NOT use for response body analysis or status/timing checks (use http_check) or for TLS certificate validation (use ssl_check) - this looks at headers only. Returns: per-header present/missing lines with truncated values, plus a final 'Оценка: A-F (N/6 заголовков)'; a failed request returns a clear error.",
+     "inputSchema": {"type": "object", "properties": {
+         "url": {"type": "string", "description": "URL or bare domain to check, e.g. example.com"}},
+         "required": ["url"]}},
+    {"name": "email_dns_health", "description": "Check a domain's email security DNS records: MX (mail servers), SPF (v=spf1 TXT - detects the multiple-SPF-records misconfiguration) and DMARC (_dmarc.<domain> TXT). NXDOMAIN is handled gracefully as 'no records', not an error. Use when mail delivery or spoofing protection matters: setting up a domain, auditing why mail lands in spam. Do NOT use for general record lookups (use dns_lookup with any record type) or propagation checks across resolvers (use dns_propagation). Returns: MX list, SPF record or 'not found' note, DMARC record or 'not found' note; per-section errors are reported inline without failing the whole check.",
+     "inputSchema": {"type": "object", "properties": {
+         "domain": {"type": "string", "description": "domain to check, e.g. example.com"},
+         "server": {"type": "string", "description": "DNS resolver to query (default 8.8.8.8)"}},
+         "required": ["domain"]}},
 ]
 
 # MCP annotations: помогают клиенту понять безопасность инструментов
@@ -1524,6 +1633,8 @@ _ANNOTATIONS = {
     "http_benchmark": {"readOnlyHint": True, "destructiveHint": False},
     "port_watch": {"readOnlyHint": True, "destructiveHint": False},
     "mdns_discover": {"readOnlyHint": True, "destructiveHint": False},
+    "http_security_headers": {"readOnlyHint": True, "destructiveHint": False},
+    "email_dns_health": {"readOnlyHint": True, "destructiveHint": False},
 }
 
 for _tool in TOOLS:
@@ -1563,6 +1674,8 @@ HANDLERS = {
     "http_benchmark": tool_http_benchmark,
     "port_watch": tool_port_watch,
     "mdns_discover": tool_mdns_discover,
+    "http_security_headers": tool_http_security_headers,
+    "email_dns_health": tool_email_dns_health,
 }
 
 

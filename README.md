@@ -1,6 +1,6 @@
 # net-admin-mcp
 
-[![net-admin-mcp MCP server - quality and maintenance score on Glama](https://glama.ai/mcp/servers/AtomikSage/net-admin-mcp/badges/card.svg?v=1.3.0)](https://glama.ai/mcp/servers/AtomikSage/net-admin-mcp)
+[![net-admin-mcp MCP server - quality and maintenance score on Glama](https://glama.ai/mcp/servers/AtomikSage/net-admin-mcp/badges/card.svg?v=1.4.0)](https://glama.ai/mcp/servers/AtomikSage/net-admin-mcp)
 [![Net Admin MCP server](https://mcprush.com/badge/net-admin-mcp/card.svg)](https://mcprush.com/to/net-admin-mcp?ref=badge)
 
 [![CI](https://github.com/AtomikSage/net-admin-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/AtomikSage/net-admin-mcp/actions/workflows/ci.yml)
@@ -18,9 +18,9 @@ Works with Claude Desktop, Cursor, and any MCP-compatible client.
 
 ## Why
 
-AI agents can write code, but when a user asks "is the site down or is it me?", "which DNS is fastest here?" or "what's on my network?" - they need real network tools. This server gives them 32 diagnostics that run in milliseconds and require nothing but Python 3.10+.
+AI agents can write code, but when a user asks "is the site down or is it me?", "which DNS is fastest here?" or "what's on my network?" - they need real network tools. This server gives them 34 diagnostics that run in milliseconds and require nothing but Python 3.10+.
 
-## Tools (32)
+## Tools (34)
 
 | Tool | What it does |
 |---|---|
@@ -56,6 +56,8 @@ AI agents can write code, but when a user asks "is the site down or is it me?", 
 | `firewall_status` | firewall on/off per profile (netsh / ufw / iptables / socketfilterfw) |
 | `set_dns` 🪟 | set adapter DNS servers |
 | `flush_dns` | flush DNS cache |
+| `http_security_headers` | grade a site's HTTP security headers (HSTS, CSP, X-Frame-Options, ...) with an A-F verdict |
+| `email_dns_health` | domain email security: MX list, SPF (detects duplicate-SPF misconfig), DMARC |
 
 🪟 = Windows-only; everything else runs on Windows, Linux and macOS.
 
@@ -79,7 +81,7 @@ Note: `wifi_scan` now also supports macOS via the legacy `airport -s` utility wi
 
 For **Cursor** (`~/.cursor/mcp.json`) the same block goes under `"mcpServers"`.
 
-3. Restart the client. Done - the agent now has 32 network tools.
+3. Restart the client. Done - the agent now has 34 network tools.
 
 ## Examples
 
@@ -99,11 +101,11 @@ Ask your agent:
 
 ## Safety
 
-Read-only by default: 29 of 32 tools change nothing on the system. The three mutating tools (`set_dns`, `flush_dns`, `wake_on_lan`) are idempotent and marked with MCP annotations. All scanning tools have built-in limits (threads, deadlines, caps).
+Read-only by default: 31 of 34 tools change nothing on the system. The three mutating tools (`set_dns`, `flush_dns`, `wake_on_lan`) are idempotent and marked with MCP annotations. All scanning tools have built-in limits (threads, deadlines, caps).
 
 ## Related projects
 
-- [win-admin-mcp](https://github.com/AtomikSage/win-admin-mcp) - sister MCP server for Windows system administration: services, startup apps, hosts file, temp cleanup, processes and full PowerShell (45 tools).
+- [win-admin-mcp](https://github.com/AtomikSage/win-admin-mcp) - sister MCP server for Windows system administration: services, startup apps, hosts file, temp cleanup, processes and full PowerShell (28 tools).
 
 ---
 
@@ -117,9 +119,9 @@ Read-only by default: 29 of 32 tools change nothing on the system. The three mut
 
 1. Скачайте `net_admin_mcp.py`
 2. Добавьте в конфиг клиента (пример для Claude Desktop выше в английской части)
-3. Перезапустите клиент - у агента появилось 32 сетевых инструмента
+3. Перезапустите клиент - у агента появилось 34 сетевых инструмента
 
-## Инструменты (32)
+## Инструменты (34)
 
 | Инструмент | Что делает |
 |---|---|
@@ -155,6 +157,8 @@ Read-only by default: 29 of 32 tools change nothing on the system. The three mut
 | `firewall_status` | состояние фаервола по профилям |
 | `set_dns` 🪟 | установка DNS-серверов на адаптере |
 | `flush_dns` | сброс DNS-кэша |
+| `http_security_headers` | оценка security-заголовков сайта (HSTS, CSP, X-Frame-Options, ...) с вердиктом A-F |
+| `email_dns_health` | почтовая безопасность домена: MX, SPF (ловит дубли SPF-записей), DMARC |
 
 🪟 = только Windows; остальное работает на Windows, Linux и macOS.
 
@@ -175,7 +179,7 @@ Read-only by default: 29 of 32 tools change nothing on the system. The three mut
 
 ## Безопасность
 
-29 из 32 инструментов - только чтение. Три изменяющих (`set_dns`, `flush_dns`, `wake_on_lan`) идемпотентны и помечены MCP-аннотациями. Все сканеры имеют встроенные лимиты.
+31 из 34 инструментов - только чтение. Три изменяющих (`set_dns`, `flush_dns`, `wake_on_lan`) идемпотентны и помечены MCP-аннотациями. Все сканеры имеют встроенные лимиты.
 
 ## License
 
